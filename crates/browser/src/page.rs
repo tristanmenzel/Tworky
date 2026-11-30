@@ -161,7 +161,6 @@ pub struct Page<'a, C: Cdp> {
     pub cdp: &'a C,
     pub events: &'a PageEvents,
     pub viewport: Viewport,
-    /// The emulation scale the page is drawn at, which pointer input is converted by.
     pub input_scale: f64,
 }
 

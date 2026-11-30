@@ -57,9 +57,8 @@ impl Target {
     }
 }
 
-/// How pointer input reaches the page. `scale` is the emulation scale the page is drawn at:
-/// Chromium takes input coordinates in the scaled view and divides them by it, while quads and
-/// screenshots are in page CSS pixels.
+/// `scale` is the emulation scale the page is drawn at. Chromium divides input coordinates by it,
+/// while quads and screenshots are in page CSS pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pointer {
     pub mobile: bool,
