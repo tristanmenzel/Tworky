@@ -1374,10 +1374,16 @@ fn env_worker() -> Option<String> {
 fn load_write_parent(ws: &Workspace, args: ParentArgs) -> Result<SubtaskParent> {
     let env_worker = env_worker();
     let arg_worker = args.worker.clone();
+    ensure_own_worker(env_worker.as_deref(), arg_worker.as_deref())?;
     let worker_issue = match &env_worker {
         Some(id) => ws.state.get(id)?.context("worker not found")?.issue,
         None => None,
     };
+    ensure_worker_has_issue(
+        env_worker.as_deref(),
+        worker_issue.as_ref(),
+        no_issue_to_write,
+    )?;
     let mut parent = load_parent(ws, args)?;
     ensure_write_scope(
         env_worker.as_deref(),
@@ -1405,8 +1411,11 @@ fn is_same_issue(
     issue: &tworky_core::state::IssueRef,
     other: &tworky_core::hierarchy::Issue,
 ) -> bool {
-    issue.id == other.id
-        || (issue.repo.eq_ignore_ascii_case(&other.repo) && issue.number == other.number)
+    if issue.id.is_empty() {
+        issue.repo.eq_ignore_ascii_case(&other.repo) && issue.number == other.number
+    } else {
+        issue.id == other.id
+    }
 }
 
 /// Inside a worker, subtask writes run without a prompt, so they may only touch the worker's own issue's sub-issues.
@@ -1420,9 +1429,7 @@ fn ensure_write_scope(
     let Some(env_worker) = env_worker else {
         return Ok(());
     };
-    let issue = worker_issue.with_context(|| {
-        format!("worker {env_worker} has no issue, so it can't change subtasks")
-    })?;
+    let issue = worker_issue.with_context(|| no_issue_to_write(env_worker))?;
     anyhow::ensure!(
         is_same_issue(issue, parent),
         "inside worker {env_worker}, this command acts only on subtasks of {}#{}, not {}#{}{}",
@@ -1469,6 +1476,21 @@ fn no_issue_to_add(worker: &str) -> String {
     format!(
         "worker {worker} has no issue, so it can't add subtasks; ask the user to add it outside the session"
     )
+}
+
+fn no_issue_to_write(worker: &str) -> String {
+    format!("worker {worker} has no issue, so it can't change subtasks")
+}
+
+fn ensure_worker_has_issue(
+    env_worker: Option<&str>,
+    worker_issue: Option<&tworky_core::state::IssueRef>,
+    no_issue: fn(&str) -> String,
+) -> Result<()> {
+    match env_worker {
+        Some(id) if worker_issue.is_none() => anyhow::bail!(no_issue(id)),
+        _ => Ok(()),
+    }
 }
 
 fn ensure_own_worker(env_worker: Option<&str>, arg_worker: Option<&str>) -> Result<()> {
@@ -1728,11 +1750,12 @@ fn subtask_add(
     dry_run: bool,
 ) -> Result<()> {
     let env_worker = env_worker();
+    ensure_own_worker(env_worker.as_deref(), parent.worker.as_deref())?;
     let env_issue = match &env_worker {
         Some(id) => ws.state.get(id)?.context("worker not found")?.issue,
         None => None,
     };
-    ensure_own_worker(env_worker.as_deref(), parent.worker.as_deref())?;
+    ensure_worker_has_issue(env_worker.as_deref(), env_issue.as_ref(), no_issue_to_add)?;
     let (parent_id, repo, label) = match parent.parent {
         Some(reference) => {
             let url = resolve_parent_url(ws, &reference, parent.worker.clone())?;
@@ -1759,11 +1782,6 @@ fn subtask_add(
             )
         }
         None => {
-            if let Some(id) = &env_worker
-                && env_issue.is_none()
-            {
-                anyhow::bail!(no_issue_to_add(id));
-            }
             let issue = worker_issue(ws, parent.worker)?;
             let label = format!("{}#{}", issue.repo, issue.number);
             (issue.id, issue.repo, label)
@@ -2640,6 +2658,37 @@ mod tests {
         assert!(err.contains("drop -w acme-2"), "{err}");
         assert!(ensure_add_scope(None, None, None, None, &other).is_ok());
         assert!(ensure_add_scope(None, Some("acme-2"), None, None, &other).is_ok());
+    }
+
+    #[test]
+    fn same_issue_compares_ids_and_falls_back_to_repo_and_number_without_one() {
+        let own = issue_ref("I_1", "acme/api", 1);
+        assert!(is_same_issue(&own, &issue("I_1", "acme/api", 1, None)));
+        assert!(!is_same_issue(&own, &issue("I_9", "Acme/API", 1, None)));
+        let legacy = issue_ref("", "acme/api", 1);
+        assert!(is_same_issue(&legacy, &issue("I_9", "Acme/API", 1, None)));
+        assert!(!is_same_issue(&legacy, &issue("I_1", "acme/api", 2, None)));
+    }
+
+    #[test]
+    fn a_worker_without_an_issue_is_refused_before_parent_is_read() {
+        let own = issue_ref("I_1", "acme/api", 1);
+        let w = Some("acme-1");
+        let err = ensure_worker_has_issue(w, None, no_issue_to_add)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("acme-1 has no issue"), "{err}");
+        assert!(err.contains("ask the user"), "{err}");
+        let err = ensure_worker_has_issue(w, None, no_issue_to_write)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("acme-1 has no issue, so it can't change subtasks"),
+            "{err}"
+        );
+        assert!(!err.contains("--parent"), "{err}");
+        assert!(ensure_worker_has_issue(w, Some(&own), no_issue_to_write).is_ok());
+        assert!(ensure_worker_has_issue(None, None, no_issue_to_write).is_ok());
     }
 
     #[test]
