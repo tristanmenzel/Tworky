@@ -454,6 +454,14 @@ enum WorkerCommand {
     },
     /// Print the claude command a session would run
     Launch(WorkerArg),
+    /// Set the worker's issue's Status on the project's status board, by option name
+    Status {
+        status: String,
+        #[command(flatten)]
+        worker: WorkerArg,
+    },
+    /// Set the worker's issue's Status to In Progress on the project's status board
+    Start(WorkerArg),
 }
 
 #[derive(Subcommand)]
@@ -1325,10 +1333,14 @@ fn load_parent(ws: &Workspace, args: ParentArgs) -> Result<SubtaskParent> {
     })
 }
 
-fn load_write_parent(ws: &Workspace, args: ParentArgs) -> Result<SubtaskParent> {
-    let env_worker = std::env::var("TW_WORKER_ID")
+fn env_worker() -> Option<String> {
+    std::env::var("TW_WORKER_ID")
         .ok()
-        .filter(|id| !id.is_empty());
+        .filter(|id| !id.is_empty())
+}
+
+fn load_write_parent(ws: &Workspace, args: ParentArgs) -> Result<SubtaskParent> {
+    let env_worker = env_worker();
     let arg_worker = args.worker.clone();
     let worker_issue = match &env_worker {
         Some(id) => ws.state.get(id)?.context("worker not found")?.issue,
@@ -1354,14 +1366,10 @@ fn ensure_write_scope(
     worker_issue: Option<&tworky_core::state::IssueRef>,
     parent: &tworky_core::hierarchy::Issue,
 ) -> Result<()> {
+    ensure_own_worker(env_worker, arg_worker)?;
     let Some(env_worker) = env_worker else {
         return Ok(());
     };
-    if let Some(arg) = arg_worker.filter(|arg| *arg != env_worker) {
-        anyhow::bail!(
-            "inside worker {env_worker}, this command acts only on its own issue's subtasks; drop -w {arg}"
-        );
-    }
     let issue = worker_issue.with_context(|| {
         format!("worker {env_worker} has no issue, so it can't change subtasks")
     })?;
@@ -1375,6 +1383,15 @@ fn ensure_write_scope(
         parent.repo,
         parent.number
     );
+    Ok(())
+}
+
+fn ensure_own_worker(env_worker: Option<&str>, arg_worker: Option<&str>) -> Result<()> {
+    if let (Some(env_worker), Some(arg)) = (env_worker, arg_worker)
+        && arg != env_worker
+    {
+        anyhow::bail!("inside worker {env_worker}, -w can only name this worker; drop -w {arg}");
+    }
     Ok(())
 }
 
@@ -1887,7 +1904,33 @@ fn worker(cmd: WorkerCommand) -> Result<()> {
             println!("cd {}", l.cwd.display());
             println!("{} {}", l.program, l.args.join(" "));
         }
+        WorkerCommand::Status {
+            status,
+            worker: WorkerArg { id },
+        } => worker_issue_status(&ws, &id, &status)?,
+        WorkerCommand::Start(WorkerArg { id }) => worker_issue_status(&ws, &id, "In Progress")?,
     }
+    Ok(())
+}
+
+fn worker_issue_status(ws: &Workspace, id: &str, status: &str) -> Result<()> {
+    ensure_own_worker(env_worker().as_deref(), Some(id))?;
+    let w = ws.state.get(id)?.context("worker not found")?;
+    let issue = w
+        .issue
+        .with_context(|| format!("worker {id} has no issue"))?;
+    let mut found = github::issue_lookup(&issue.url, &|i| is_subtask(Some(ws), i))?;
+    let mut target = found
+        .index
+        .issues
+        .remove(&found.id)
+        .context("issue not loaded")?;
+    let board = status_board(ws, &target)?;
+    let option = board.option(status)?;
+    let set = github::set_board_option(&mut target, &board, option);
+    notify_issues_changed(ws);
+    set?;
+    println!("{}#{} Status: {}", target.repo, target.number, option.name);
     Ok(())
 }
 
@@ -2443,6 +2486,15 @@ mod tests {
         assert!(ensure_write_scope(w, w, None, &parent).is_err());
         assert!(ensure_write_scope(None, None, None, &other).is_ok());
         assert!(ensure_write_scope(None, Some("acme-2"), None, &other).is_ok());
+    }
+
+    #[test]
+    fn inside_a_worker_w_can_only_name_that_worker() {
+        assert!(ensure_own_worker(Some("acme-1"), Some("acme-1")).is_ok());
+        assert!(ensure_own_worker(Some("acme-1"), None).is_ok());
+        let err = ensure_own_worker(Some("acme-1"), Some("acme-2")).unwrap_err();
+        assert!(err.to_string().contains("drop -w acme-2"), "{err}");
+        assert!(ensure_own_worker(None, Some("acme-2")).is_ok());
     }
 
     #[test]
