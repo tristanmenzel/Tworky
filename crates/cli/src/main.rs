@@ -321,7 +321,7 @@ enum SubtaskCommand {
 
 #[derive(Args)]
 struct ParentArgs {
-    /// Parent issue URL (defaults to the worker's issue)
+    /// Parent issue: URL, owner/repo#number, or number in the worker's issue's repo (defaults to the worker's issue)
     #[arg(long)]
     parent: Option<String>,
     #[arg(long = "worker", short = 'w', env = "TW_WORKER_ID", hide = true)]
@@ -1307,6 +1307,7 @@ struct SubtaskParent {
     issue: tworky_core::hierarchy::Issue,
     index: IssueIndex,
     boards_loaded: bool,
+    own_status_hint: String,
 }
 
 impl SubtaskParent {
@@ -1317,7 +1318,7 @@ impl SubtaskParent {
 
 fn load_parent(ws: &Workspace, args: ParentArgs) -> Result<SubtaskParent> {
     let url = match args.parent {
-        Some(url) => url,
+        Some(reference) => resolve_parent_url(ws, &reference, args.worker)?,
         None => worker_issue(ws, args.worker)?.url,
     };
     let found = github::issue_lookup(&url, &|i| is_subtask(Some(ws), i))?;
@@ -1330,7 +1331,38 @@ fn load_parent(ws: &Workspace, args: ParentArgs) -> Result<SubtaskParent> {
         issue,
         index: found.index,
         boards_loaded: found.boards_loaded,
+        own_status_hint: String::new(),
     })
+}
+
+fn resolve_parent_url(ws: &Workspace, reference: &str, worker: Option<String>) -> Result<String> {
+    let worker_repo = match (parse_subtask_ref(reference), worker) {
+        (Ok(SubtaskRef::Number(_)), Some(id)) => ws
+            .state
+            .get(&id)?
+            .context("worker not found")?
+            .issue
+            .map(|issue| issue.repo),
+        _ => None,
+    };
+    parent_url(reference, worker_repo.as_deref())
+}
+
+fn parent_url(reference: &str, worker_repo: Option<&str>) -> Result<String> {
+    let (repo, number) = match parse_subtask_ref(reference) {
+        Ok(SubtaskRef::InRepo(repo, number)) => (repo, number),
+        Ok(SubtaskRef::Number(number)) => (
+            worker_repo
+                .context("pass --parent as an issue URL or owner/repo#n")?
+                .to_string(),
+            number,
+        ),
+        Err(_) => anyhow::bail!(
+            "expected an issue URL, owner/repo#number or number for --parent, got '{}'",
+            reference.trim()
+        ),
+    };
+    Ok(format!("https://github.com/{repo}/issues/{number}"))
 }
 
 fn env_worker() -> Option<String> {
@@ -1346,17 +1378,35 @@ fn load_write_parent(ws: &Workspace, args: ParentArgs) -> Result<SubtaskParent> 
         Some(id) => ws.state.get(id)?.context("worker not found")?.issue,
         None => None,
     };
-    let parent = load_parent(ws, args)?;
+    let mut parent = load_parent(ws, args)?;
     ensure_write_scope(
         env_worker.as_deref(),
         arg_worker.as_deref(),
         worker_issue.as_ref(),
         &parent.issue,
     )?;
+    if let Some(issue) = worker_issue.as_ref().filter(|_| env_worker.is_some()) {
+        parent.own_status_hint = own_status_hint(issue);
+    }
     ws.config
         .project_for_repo(&parent.issue.repo)
         .with_context(|| format!("no project config matches {}", parent.issue.repo))?;
     Ok(parent)
+}
+
+fn own_status_hint(issue: &tworky_core::state::IssueRef) -> String {
+    format!(
+        "; if you meant to set {}#{}'s own Status, use `tw worker status` or `tw worker start`",
+        issue.repo, issue.number
+    )
+}
+
+fn is_same_issue(
+    issue: &tworky_core::state::IssueRef,
+    other: &tworky_core::hierarchy::Issue,
+) -> bool {
+    issue.id == other.id
+        || (issue.repo.eq_ignore_ascii_case(&other.repo) && issue.number == other.number)
 }
 
 /// Inside a worker, subtask writes run without a prompt, so they may only touch the worker's own issue's sub-issues.
@@ -1373,17 +1423,52 @@ fn ensure_write_scope(
     let issue = worker_issue.with_context(|| {
         format!("worker {env_worker} has no issue, so it can't change subtasks")
     })?;
-    let own = issue.id == parent.id
-        || (issue.repo.eq_ignore_ascii_case(&parent.repo) && issue.number == parent.number);
     anyhow::ensure!(
-        own,
-        "inside worker {env_worker}, this command acts only on subtasks of {}#{}, not {}#{}",
+        is_same_issue(issue, parent),
+        "inside worker {env_worker}, this command acts only on subtasks of {}#{}, not {}#{}{}",
+        issue.repo,
+        issue.number,
+        parent.repo,
+        parent.number,
+        own_status_hint(issue)
+    );
+    Ok(())
+}
+
+/// Inside a worker, `tw subtask add` runs without a prompt, so it may only add under the worker's issue or that issue's parent.
+fn ensure_add_scope(
+    env_worker: Option<&str>,
+    arg_worker: Option<&str>,
+    worker_issue: Option<&tworky_core::state::IssueRef>,
+    worker_issue_parent_id: Option<&str>,
+    parent: &tworky_core::hierarchy::Issue,
+) -> Result<()> {
+    ensure_own_worker(env_worker, arg_worker)?;
+    let Some(env_worker) = env_worker else {
+        return Ok(());
+    };
+    let issue = worker_issue.with_context(|| no_issue_to_add(env_worker))?;
+    if is_same_issue(issue, parent) || worker_issue_parent_id == Some(parent.id.as_str()) {
+        return Ok(());
+    }
+    let reach = if worker_issue_parent_id.is_some() {
+        "or its parent"
+    } else {
+        "(it has no parent)"
+    };
+    anyhow::bail!(
+        "inside worker {env_worker}, tw subtask add acts only under {}#{} {reach}, not {}#{}",
         issue.repo,
         issue.number,
         parent.repo,
         parent.number
-    );
-    Ok(())
+    )
+}
+
+fn no_issue_to_add(worker: &str) -> String {
+    format!(
+        "worker {worker} has no issue, so it can't add subtasks; ask the user to add it outside the session"
+    )
 }
 
 fn ensure_own_worker(env_worker: Option<&str>, arg_worker: Option<&str>) -> Result<()> {
@@ -1424,7 +1509,12 @@ fn load_target(
 ) -> Result<tworky_core::hierarchy::Issue> {
     let reference = parse_subtask_ref(reference)?;
     let children = parent.index.children(&parent.issue.id);
-    let (repo, number) = subtask_target(&parent.issue, &children, &reference)?;
+    let (repo, number) = subtask_target(
+        &parent.issue,
+        &children,
+        &reference,
+        &parent.own_status_hint,
+    )?;
     let url = format!("https://github.com/{repo}/issues/{number}");
     let mut found = github::issue_lookup(&url, &|i| is_subtask(Some(ws), i))?;
     let target = found
@@ -1432,7 +1522,7 @@ fn load_target(
         .issues
         .remove(&found.id)
         .context("subtask not loaded")?;
-    ensure_child_of(&target, &parent.issue)?;
+    ensure_child_of(&target, &parent.issue, &parent.own_status_hint)?;
     Ok(target)
 }
 
@@ -1470,6 +1560,7 @@ fn subtask_target(
     parent: &tworky_core::hierarchy::Issue,
     children: &[&tworky_core::hierarchy::Issue],
     reference: &SubtaskRef,
+    own_status_hint: &str,
 ) -> Result<(String, u64)> {
     let (repo, number) = match reference {
         SubtaskRef::Number(n) => {
@@ -1490,7 +1581,7 @@ fn subtask_target(
     };
     anyhow::ensure!(
         !(repo.eq_ignore_ascii_case(&parent.repo) && number == parent.number),
-        "{repo}#{number} is the parent issue, not one of its subtasks"
+        "{repo}#{number} is the parent issue, not one of its subtasks{own_status_hint}"
     );
     Ok((repo, number))
 }
@@ -1498,11 +1589,12 @@ fn subtask_target(
 fn ensure_child_of(
     target: &tworky_core::hierarchy::Issue,
     parent: &tworky_core::hierarchy::Issue,
+    own_status_hint: &str,
 ) -> Result<()> {
     let label = format!("{}#{}", target.repo, target.number);
     anyhow::ensure!(
         target.id != parent.id,
-        "{label} is the parent issue, not one of its subtasks"
+        "{label} is the parent issue, not one of its subtasks{own_status_hint}"
     );
     anyhow::ensure!(
         target.parent_id.as_deref() == Some(parent.id.as_str()),
@@ -1635,10 +1727,31 @@ fn subtask_add(
     parent: ParentArgs,
     dry_run: bool,
 ) -> Result<()> {
+    let env_worker = env_worker();
+    let env_issue = match &env_worker {
+        Some(id) => ws.state.get(id)?.context("worker not found")?.issue,
+        None => None,
+    };
+    ensure_own_worker(env_worker.as_deref(), parent.worker.as_deref())?;
     let (parent_id, repo, label) = match parent.parent {
-        Some(url) => {
+        Some(reference) => {
+            let url = resolve_parent_url(ws, &reference, parent.worker.clone())?;
             let (index, id) = github::issue_by_url(&url, &|i| is_subtask(Some(ws), i))?;
             let issue = index.get(&id).context("parent not loaded")?;
+            let own_parent_id = match &env_issue {
+                Some(own) if !is_same_issue(own, issue) => {
+                    let found = github::issue_lookup(&own.url, &|i| is_subtask(Some(ws), i))?;
+                    found.index.get(&found.id).and_then(|i| i.parent_id.clone())
+                }
+                _ => None,
+            };
+            ensure_add_scope(
+                env_worker.as_deref(),
+                parent.worker.as_deref(),
+                env_issue.as_ref(),
+                own_parent_id.as_deref(),
+                issue,
+            )?;
             (
                 id.clone(),
                 issue.repo.clone(),
@@ -1646,6 +1759,11 @@ fn subtask_add(
             )
         }
         None => {
+            if let Some(id) = &env_worker
+                && env_issue.is_none()
+            {
+                anyhow::bail!(no_issue_to_add(id));
+            }
             let issue = worker_issue(ws, parent.worker)?;
             let label = format!("{}#{}", issue.repo, issue.number);
             (issue.id, issue.repo, label)
@@ -2479,13 +2597,76 @@ mod tests {
         let other = issue("I_2", "acme/api", 2, None);
         let w = Some("acme-1");
         assert!(ensure_write_scope(w, w, Some(&own), &parent).is_ok());
-        let err = ensure_write_scope(w, w, Some(&own), &other).unwrap_err();
-        assert!(err.to_string().contains("not acme/api#2"), "{err}");
+        let err = ensure_write_scope(w, w, Some(&own), &other)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not acme/api#2"), "{err}");
+        assert!(err.contains("`tw worker status`"), "{err}");
         let err = ensure_write_scope(w, Some("acme-2"), Some(&own), &parent).unwrap_err();
         assert!(err.to_string().contains("drop -w acme-2"), "{err}");
         assert!(ensure_write_scope(w, w, None, &parent).is_err());
         assert!(ensure_write_scope(None, None, None, &other).is_ok());
         assert!(ensure_write_scope(None, Some("acme-2"), None, &other).is_ok());
+    }
+
+    #[test]
+    fn subtask_add_inside_a_worker_acts_only_under_its_issue_or_its_parent() {
+        let own = issue_ref("I_1", "acme/api", 1);
+        let own_issue = issue("I_1", "acme/api", 1, Some("S"));
+        let story = issue("S", "acme/api", 5, None);
+        let other = issue("I_2", "acme/api", 2, None);
+        let w = Some("acme-1");
+        assert!(ensure_add_scope(w, w, Some(&own), None, &own_issue).is_ok());
+        assert!(ensure_add_scope(w, w, Some(&own), Some("S"), &story).is_ok());
+        let err = ensure_add_scope(w, w, Some(&own), Some("S"), &other)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("acts only under acme/api#1 or its parent, not acme/api#2"),
+            "{err}"
+        );
+        assert!(!err.contains("tw worker"), "{err}");
+        let err = ensure_add_scope(w, w, Some(&own), None, &story)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not acme/api#5"), "{err}");
+        let err = ensure_add_scope(w, w, None, None, &own_issue)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("ask the user"), "{err}");
+        let err = ensure_add_scope(w, Some("acme-2"), Some(&own), None, &own_issue)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("drop -w acme-2"), "{err}");
+        assert!(ensure_add_scope(None, None, None, None, &other).is_ok());
+        assert!(ensure_add_scope(None, Some("acme-2"), None, None, &other).is_ok());
+    }
+
+    #[test]
+    fn parent_takes_a_url_owner_repo_number_or_a_number_in_the_workers_repo() {
+        let url = "https://github.com/acme/web/issues/7";
+        for worker_repo in [None, Some("acme/api")] {
+            assert_eq!(parent_url(url, worker_repo).unwrap(), url);
+            assert_eq!(parent_url("acme/web#7", worker_repo).unwrap(), url);
+        }
+        for bare in ["7", "#7"] {
+            assert_eq!(
+                parent_url(bare, Some("acme/web")).unwrap(),
+                "https://github.com/acme/web/issues/7"
+            );
+        }
+        let err = parent_url("7", None).unwrap_err().to_string();
+        assert!(
+            err.contains("pass --parent as an issue URL or owner/repo#n"),
+            "{err}"
+        );
+        let err = parent_url("the story", Some("acme/web"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "expected an issue URL, owner/repo#number or number for --parent, got 'the story'"
+        );
     }
 
     #[test]
@@ -2525,8 +2706,9 @@ mod tests {
         let web = issue("A", "acme/web", 11, Some("P"));
         let api = issue("B", "acme/api", 12, Some("P"));
         let api_dup = issue("C", "acme/api", 11, Some("P"));
-        let target =
-            |children: &[&tworky_core::hierarchy::Issue], r| subtask_target(&parent, children, &r);
+        let target = |children: &[&tworky_core::hierarchy::Issue], r| {
+            subtask_target(&parent, children, &r, "")
+        };
 
         assert_eq!(
             target(&[&web, &api], SubtaskRef::Number(12)).unwrap(),
@@ -2550,20 +2732,35 @@ mod tests {
     #[test]
     fn the_parent_is_never_a_target() {
         let parent = issue("P", "acme/web", 10, None);
-        assert!(subtask_target(&parent, &[], &SubtaskRef::Number(10)).is_err());
-        assert!(subtask_target(&parent, &[], &SubtaskRef::InRepo("Acme/Web".into(), 10)).is_err());
-        assert!(ensure_child_of(&parent, &parent).is_err());
+        let err = subtask_target(&parent, &[], &SubtaskRef::Number(10), "")
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("tw worker"), "{err}");
+        assert!(
+            subtask_target(&parent, &[], &SubtaskRef::InRepo("Acme/Web".into(), 10), "").is_err()
+        );
+        assert!(ensure_child_of(&parent, &parent, "").is_err());
+
+        let hint = own_status_hint(&issue_ref("P", "acme/web", 10));
+        let err = subtask_target(&parent, &[], &SubtaskRef::Number(10), &hint)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`tw worker start`"), "{err}");
+        let err = ensure_child_of(&parent, &parent, &hint)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`tw worker start`"), "{err}");
     }
 
     #[test]
     fn a_target_must_be_a_sub_issue_of_the_parent() {
         let parent = issue("P", "acme/web", 10, None);
-        assert!(ensure_child_of(&issue("A", "acme/web", 11, Some("P")), &parent).is_ok());
-        let err = ensure_child_of(&issue("B", "acme/web", 12, Some("Q")), &parent)
+        assert!(ensure_child_of(&issue("A", "acme/web", 11, Some("P")), &parent, "").is_ok());
+        let err = ensure_child_of(&issue("B", "acme/web", 12, Some("Q")), &parent, "")
             .unwrap_err()
             .to_string();
         assert!(err.contains("not a sub-issue of acme/web#10"), "{err}");
-        assert!(ensure_child_of(&issue("C", "acme/web", 13, None), &parent).is_err());
+        assert!(ensure_child_of(&issue("C", "acme/web", 13, None), &parent, "").is_err());
     }
 
     #[test]
