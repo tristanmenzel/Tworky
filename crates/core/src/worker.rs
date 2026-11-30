@@ -1579,14 +1579,14 @@ pub fn worker_claude_md(
     if w.issue.is_some() {
         push(
             &mut md,
-            "Set this worker's own issue's Status with these, which also run without a prompt:\n\n\
+            "Set this worker's own issue's Status with these, which run without a prompt:\n\n\
              - `tw worker start`: set this worker's issue's Status to In Progress\n\
              - `tw worker status \"<status>\"`: set its Status on the project's board\n",
         );
     }
     push(
         &mut md,
-        "These and `tw subtask add` run without a prompt, so agree subtasks with the user before adding them. Creating \
+        "The `tw subtask` commands above, including `tw subtask add`, run without a prompt, so agree subtasks with the user before adding them. Creating \
          issues and posting comments or reviews show the user a permission prompt with the exact command, even in \
          auto mode, so the user approves each one there. Use these commands, which the prompt recognises, rather \
          than `gh api`:\n\n\
