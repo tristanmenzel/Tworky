@@ -57,6 +57,21 @@ impl Target {
     }
 }
 
+/// How pointer input reaches the page. `scale` is the emulation scale the page is drawn at:
+/// Chromium takes input coordinates in the scaled view and divides them by it, while quads and
+/// screenshots are in page CSS pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pointer {
+    pub mobile: bool,
+    pub scale: f64,
+}
+
+impl Pointer {
+    fn input(self, (x, y): (f64, f64)) -> (f64, f64) {
+        (x * self.scale, y * self.scale)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Button {
     Left,
@@ -312,10 +327,12 @@ fn click_events(x: f64, y: f64, button: Button, double: bool, mobile: bool) -> C
 async fn at_target(
     cdp: &impl Cdp,
     target: Target,
+    pointer: Pointer,
     events: impl FnOnce(f64, f64) -> Calls,
 ) -> Result<Value, String> {
     let (x, y) = resolve(cdp, target).await?;
-    call_all(cdp, events(x, y)).await?;
+    let (input_x, input_y) = pointer.input((x, y));
+    call_all(cdp, events(input_x, input_y)).await?;
     Ok(json!({ "at": point_json(x, y) }))
 }
 
@@ -324,19 +341,19 @@ pub async fn click(
     target: Target,
     button: Button,
     double: bool,
-    mobile: bool,
+    pointer: Pointer,
 ) -> Result<Value, String> {
-    if mobile && button != Button::Left {
+    if pointer.mobile && button != Button::Left {
         return Err("mobile tabs take taps only; right and middle clicks are not available".into());
     }
-    at_target(cdp, target, |x, y| {
-        click_events(x, y, button, double, mobile)
+    at_target(cdp, target, pointer, |x, y| {
+        click_events(x, y, button, double, pointer.mobile)
     })
     .await
 }
 
-pub async fn hover(cdp: &impl Cdp, target: Target) -> Result<Value, String> {
-    at_target(cdp, target, |x, y| {
+pub async fn hover(cdp: &impl Cdp, target: Target, pointer: Pointer) -> Result<Value, String> {
+    at_target(cdp, target, pointer, |x, y| {
         vec![("Input.dispatchMouseEvent", mouse("mouseMoved", x, y))]
     })
     .await
@@ -389,11 +406,17 @@ pub async fn drag(
     from: Target,
     to: Target,
     steps: u32,
-    mobile: bool,
+    pointer: Pointer,
 ) -> Result<Value, String> {
     let end = resolve(cdp, to).await?;
     let start = resolve(cdp, from).await?;
-    call_all(cdp, drag_events(start, end, steps, mobile)).await?;
+    let events = drag_events(
+        pointer.input(start),
+        pointer.input(end),
+        steps,
+        pointer.mobile,
+    );
+    call_all(cdp, events).await?;
     Ok(json!({ "from": point_json(start.0, start.1), "to": point_json(end.0, end.1) }))
 }
 
@@ -424,12 +447,12 @@ pub async fn type_text(
     text: &str,
     clear: bool,
     submit: bool,
-    mobile: bool,
+    pointer: Pointer,
 ) -> Result<Value, String> {
     match target {
         Some(target) => {
-            at_target(cdp, target, |x, y| {
-                let mut calls = click_events(x, y, Button::Left, false, mobile);
+            at_target(cdp, target, pointer, |x, y| {
+                let mut calls = click_events(x, y, Button::Left, false, pointer.mobile);
                 calls.extend(typing_events(text, clear, submit));
                 calls
             })
@@ -447,6 +470,7 @@ pub async fn scroll(
     target: Option<Target>,
     delta_x: f64,
     delta_y: f64,
+    pointer: Pointer,
 ) -> Result<Value, String> {
     let wheel = |x: f64, y: f64| {
         let mut event = mouse("mouseWheel", x, y);
@@ -459,7 +483,7 @@ pub async fn scroll(
             let (x, y) = resolve(cdp, Target::Ref(id)).await?;
             Ok(json!({ "at": point_json(x, y) }))
         }
-        Some(target) => at_target(cdp, target, wheel).await,
+        Some(target) => at_target(cdp, target, pointer, wheel).await,
         None => {
             let metrics = cdp.call("Page.getLayoutMetrics", json!({})).await.ok();
             let half = |key: &str| {
@@ -469,7 +493,8 @@ pub async fn scroll(
                     .and_then(Value::as_f64)
                     .map_or(100.0, |size| size / 2.0)
             };
-            call_all(cdp, wheel(half("clientWidth"), half("clientHeight"))).await?;
+            let (x, y) = pointer.input((half("clientWidth"), half("clientHeight")));
+            call_all(cdp, wheel(x, y)).await?;
             Ok(json!({}))
         }
     }
@@ -536,6 +561,49 @@ pub async fn check(cdp: &impl Cdp, condition: &WaitCondition) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cdp::fake::FakeCdp;
+
+    const DESKTOP: Pointer = Pointer {
+        mobile: false,
+        scale: 1.0,
+    };
+
+    fn scaled(mobile: bool) -> Pointer {
+        Pointer { mobile, scale: 0.8 }
+    }
+
+    fn quads_around(x: f64, y: f64) -> FakeCdp {
+        FakeCdp::answering(move |method, _| {
+            Ok(match method {
+                "DOM.getContentQuads" => json!({ "quads": [[
+                    x - 10.0, y - 10.0, x + 10.0, y - 10.0, x + 10.0, y + 10.0, x - 10.0, y + 10.0,
+                ]] }),
+                _ => json!({}),
+            })
+        })
+    }
+
+    fn points(cdp: &FakeCdp, method: &str) -> Vec<(f64, f64)> {
+        cdp.params(method)
+            .iter()
+            .filter_map(|event| {
+                let point = event
+                    .get("touchPoints")
+                    .map_or(event, |touches| &touches[0]);
+                Some((point.get("x")?.as_f64()?, point.get("y")?.as_f64()?))
+            })
+            .collect()
+    }
+
+    fn assert_near(actual: &[(f64, f64)], expected: &[(f64, f64)]) {
+        assert_eq!(actual.len(), expected.len(), "{actual:?} vs {expected:?}");
+        for (a, e) in actual.iter().zip(expected) {
+            assert!(
+                (a.0 - e.0).abs() < 1e-9 && (a.1 - e.1).abs() < 1e-9,
+                "{actual:?} vs {expected:?}"
+            );
+        }
+    }
 
     #[test]
     fn targets_need_a_ref_or_both_coordinates() {
@@ -706,7 +774,7 @@ mod tests {
                 _ => json!({}),
             })
         });
-        let result = click(&cdp, Target::Ref(7), Button::Left, false, false)
+        let result = click(&cdp, Target::Ref(7), Button::Left, false, DESKTOP)
             .await
             .unwrap();
         assert_eq!(result["at"], json!({ "x": 20.0, "y": 30.0 }));
@@ -723,9 +791,157 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_scaled_click_on_a_ref_presses_in_input_space_and_reports_page_space() {
+        let cdp = quads_around(500.0, 345.0);
+        let result = click(&cdp, Target::Ref(7), Button::Left, false, scaled(false))
+            .await
+            .unwrap();
+        assert_eq!(result["at"], json!({ "x": 500.0, "y": 345.0 }));
+        assert_near(
+            &points(&cdp, "Input.dispatchMouseEvent"),
+            &[(400.0, 276.0); 3],
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scaled_point_target_is_scaled_like_a_ref() {
+        let cdp = FakeCdp::default();
+        let result = click(
+            &cdp,
+            Target::Point { x: 500.0, y: 345.0 },
+            Button::Left,
+            false,
+            scaled(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["at"], json!({ "x": 500.0, "y": 345.0 }));
+        assert_near(
+            &points(&cdp, "Input.dispatchMouseEvent"),
+            &[(400.0, 276.0); 3],
+        );
+
+        let cdp = FakeCdp::default();
+        hover(&cdp, Target::Point { x: 100.0, y: 50.0 }, scaled(false))
+            .await
+            .unwrap();
+        assert_near(&points(&cdp, "Input.dispatchMouseEvent"), &[(80.0, 40.0)]);
+    }
+
+    #[tokio::test]
+    async fn scaled_taps_and_typing_clicks_land_in_input_space() {
+        let cdp = quads_around(500.0, 345.0);
+        click(&cdp, Target::Ref(7), Button::Left, false, scaled(true))
+            .await
+            .unwrap();
+        assert_near(&points(&cdp, "Input.dispatchTouchEvent"), &[(400.0, 276.0)]);
+
+        let cdp = quads_around(500.0, 345.0);
+        let result = type_text(
+            &cdp,
+            Some(Target::Ref(7)),
+            "hi",
+            false,
+            false,
+            scaled(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["at"], json!({ "x": 500.0, "y": 345.0 }));
+        assert_near(
+            &points(&cdp, "Input.dispatchMouseEvent"),
+            &[(400.0, 276.0); 3],
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scaled_drag_moves_through_input_space_and_reports_page_space() {
+        let cdp = FakeCdp::default();
+        let result = drag(
+            &cdp,
+            Target::Point { x: 100.0, y: 50.0 },
+            Target::Point { x: 300.0, y: 250.0 },
+            2,
+            scaled(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result,
+            json!({ "from": { "x": 100.0, "y": 50.0 }, "to": { "x": 300.0, "y": 250.0 } })
+        );
+        assert_near(
+            &points(&cdp, "Input.dispatchMouseEvent"),
+            &[
+                (80.0, 40.0),
+                (80.0, 40.0),
+                (160.0, 120.0),
+                (240.0, 200.0),
+                (240.0, 200.0),
+            ],
+        );
+
+        let cdp = FakeCdp::default();
+        drag(
+            &cdp,
+            Target::Point { x: 100.0, y: 50.0 },
+            Target::Point { x: 300.0, y: 250.0 },
+            2,
+            scaled(true),
+        )
+        .await
+        .unwrap();
+        assert_near(
+            &points(&cdp, "Input.dispatchTouchEvent"),
+            &[(80.0, 40.0), (160.0, 120.0), (240.0, 200.0)],
+        );
+    }
+
+    #[tokio::test]
+    async fn a_scaled_scroll_scales_its_point_but_not_its_deltas() {
+        let cdp = FakeCdp::default();
+        let result = scroll(
+            &cdp,
+            Some(Target::Point { x: 500.0, y: 345.0 }),
+            0.0,
+            400.0,
+            scaled(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["at"], json!({ "x": 500.0, "y": 345.0 }));
+        assert_near(&points(&cdp, "Input.dispatchMouseEvent"), &[(400.0, 276.0)]);
+        assert_eq!(cdp.params("Input.dispatchMouseEvent")[0]["deltaY"], 400.0);
+
+        let cdp = FakeCdp::answering(|method, _| {
+            Ok(match method {
+                "Page.getLayoutMetrics" => {
+                    json!({ "cssLayoutViewport": { "clientWidth": 1600, "clientHeight": 1000 } })
+                }
+                _ => json!({}),
+            })
+        });
+        scroll(&cdp, None, 0.0, 400.0, scaled(false)).await.unwrap();
+        assert_near(&points(&cdp, "Input.dispatchMouseEvent"), &[(640.0, 400.0)]);
+        assert_eq!(cdp.params("Input.dispatchMouseEvent")[0]["deltaY"], 400.0);
+    }
+
+    #[tokio::test]
+    async fn an_unscaled_pointer_leaves_coordinates_as_they_are() {
+        let cdp = quads_around(500.0, 345.0);
+        click(&cdp, Target::Ref(7), Button::Left, false, DESKTOP)
+            .await
+            .unwrap();
+        assert_near(
+            &points(&cdp, "Input.dispatchMouseEvent"),
+            &[(500.0, 345.0); 3],
+        );
+    }
+
+    #[tokio::test]
     async fn a_stale_ref_says_to_snapshot_again() {
         let cdp = crate::cdp::fake::FakeCdp::answering(|_, _| Err("No node".into()));
-        let error = hover(&cdp, Target::Ref(3)).await.unwrap_err();
+        let error = hover(&cdp, Target::Ref(3), DESKTOP).await.unwrap_err();
         assert!(error.contains("call snapshot again"));
     }
 

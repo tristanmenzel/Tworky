@@ -52,6 +52,22 @@ pub struct Tab {
     /// Held while touch and the user agent are matched to the viewport, so a mobile flip's
     /// calls aren't interleaved with another's.
     emulation: tokio::sync::Mutex<()>,
+    metrics_sent: AtomicU64,
+    input_scale: Mutex<AppliedScale>,
+}
+
+/// The scale of the newest metrics override known to have succeeded. WebView2 doesn't document
+/// the order its calls complete in, so an older override finishing late is ignored.
+#[derive(Clone, Copy)]
+struct AppliedScale {
+    seq: u64,
+    scale: f64,
+}
+
+impl Default for AppliedScale {
+    fn default() -> Self {
+        AppliedScale { seq: 0, scale: 1.0 }
+    }
 }
 
 impl Tab {
@@ -65,6 +81,23 @@ impl Tab {
 
     pub fn viewport(&self) -> Viewport {
         *self.viewport.lock().unwrap()
+    }
+
+    pub fn input_scale(&self) -> f64 {
+        self.input_scale.lock().unwrap().scale
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn next_metrics_seq(&self) -> u64 {
+        self.metrics_sent.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn record_input_scale(&self, seq: u64, scale: f64) {
+        let mut applied = self.input_scale.lock().unwrap();
+        if seq > applied.seq {
+            *applied = AppliedScale { seq, scale };
+        }
     }
 }
 
@@ -399,6 +432,7 @@ fn page<'a>(cdp: &'a host::TabCdp, tab: &'a Tab) -> Page<'a, host::TabCdp> {
         cdp,
         events: &tab.events,
         viewport: tab.viewport(),
+        input_scale: tab.input_scale(),
     }
 }
 
@@ -565,6 +599,8 @@ async fn open_tab_as(
         viewport: Mutex::new(viewport),
         frame: Mutex::new(None),
         emulation: tokio::sync::Mutex::new(()),
+        metrics_sent: AtomicU64::new(0),
+        input_scale: Mutex::default(),
     })?;
     browser.update_saved(|s| {
         s.next_id = s.next_id.max(id);
@@ -1346,6 +1382,8 @@ mod tests {
             viewport: Mutex::new(viewport::TABLET),
             frame: Mutex::new(None),
             emulation: tokio::sync::Mutex::new(()),
+            metrics_sent: AtomicU64::new(0),
+            input_scale: Mutex::default(),
         }
     }
 
@@ -1357,6 +1395,24 @@ mod tests {
                     .unwrap()
             })
             .collect()
+    }
+
+    #[test]
+    fn input_scale_starts_at_one_and_keeps_the_newest_success() {
+        let tab = new_tab(1, Some("Admin"));
+        assert_eq!(tab.input_scale(), 1.0);
+
+        let older = tab.next_metrics_seq();
+        let newer = tab.next_metrics_seq();
+        tab.record_input_scale(newer, 0.8);
+        assert_eq!(tab.input_scale(), 0.8);
+
+        tab.record_input_scale(older, 0.5);
+        assert_eq!(tab.input_scale(), 0.8);
+
+        let latest = tab.next_metrics_seq();
+        tab.record_input_scale(latest, 1.0);
+        assert_eq!(tab.input_scale(), 1.0);
     }
 
     #[test]

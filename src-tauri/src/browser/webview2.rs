@@ -128,9 +128,17 @@ fn post_metrics(app: &AppHandle, id: u64, on_done: impl FnOnce(Result<Value, Str
         return;
     };
     let frame = tab.frame.lock().unwrap().unwrap_or(viewport::DEFAULT_FRAME);
-    let (method, params) = viewport::metrics_call(&tab.viewport(), frame);
+    let viewport = tab.viewport();
+    let (method, params) = viewport::metrics_call(&viewport, frame);
+    let scale = viewport::scale_for(&viewport, frame);
+    let seq = tab.next_metrics_seq();
     HOST.with(|h| match h.borrow().views.get(&id) {
-        Some(view) => call_raw(&view.webview(), method, &params, on_done),
+        Some(view) => call_raw(&view.webview(), method, &params, move |result| {
+            if result.is_ok() {
+                tab.record_input_scale(seq, scale);
+            }
+            on_done(result);
+        }),
         None => on_done(Err(format!("tab {id} is closed"))),
     });
 }
