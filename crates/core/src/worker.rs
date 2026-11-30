@@ -1586,7 +1586,7 @@ pub fn worker_claude_md(
     }
     push(
         &mut md,
-        "The `tw subtask` commands above, including `tw subtask add`, run without a prompt, so agree subtasks with the user before adding them. Creating \
+        "The `tw subtask` commands above and `tw subtask add` run without a prompt, so agree subtasks with the user before adding them. Creating \
          issues and posting comments or reviews show the user a permission prompt with the exact command, even in \
          auto mode, so the user approves each one there. Use these commands, which the prompt recognises, rather \
          than `gh api`:\n\n\
