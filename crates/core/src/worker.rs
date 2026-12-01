@@ -137,12 +137,14 @@ pub(crate) fn session_settings(
 /// and an answer to Claude's question or a plan approval doesn't count, so they failed until the user
 /// repeated the request. Permission rules are checked before the classifier: these `tw` commands are
 /// allowed outright, and posts on issues and PRs get an `ask` rule, which shows the command in a prompt.
-const UNPROMPTED_GITHUB_COMMANDS: [&str; 7] = [
+const UNPROMPTED_GITHUB_COMMANDS: [&str; 9] = [
     "tw subtask add",
     "tw subtask ls",
     "tw subtask assign",
     "tw subtask status",
     "tw subtask start",
+    "tw worker status",
+    "tw worker start",
     "tw issue",
     "tw pr threads",
 ];
@@ -1572,8 +1574,19 @@ pub fn worker_claude_md(
          - `tw subtask ls`: list them with state, assignees and board Status\n\
          - `tw subtask assign <n>`: assign one to the user\n\
          - `tw subtask status <n> \"<status>\"`: set its Status on the project's board\n\
-         - `tw subtask start <n>`: assign it and set its Status to In Progress\n\n\
-         These and `tw subtask add` run without a prompt, so agree subtasks with the user before adding them. Creating \
+         - `tw subtask start <n>`: assign it and set its Status to In Progress\n",
+    );
+    if w.issue.is_some() {
+        push(
+            &mut md,
+            "Set this worker's own issue's Status with these, which run without a prompt:\n\n\
+             - `tw worker start`: set this worker's issue's Status to In Progress\n\
+             - `tw worker status \"<status>\"`: set its Status on the project's board\n",
+        );
+    }
+    push(
+        &mut md,
+        "The `tw subtask` commands above and `tw subtask add` run without a prompt, so agree subtasks with the user before adding them. Creating \
          issues and posting comments or reviews show the user a permission prompt with the exact command, even in \
          auto mode, so the user approves each one there. Use these commands, which the prompt recognises, rather \
          than `gh api`:\n\n\
@@ -1854,6 +1867,8 @@ start_url = "http://localhost:5173/home"
         assert!(md.contains("npm audit fails on CI"));
         assert!(!md.contains("Link the PR to"));
         assert!(!md.contains("## Context"));
+        assert!(!md.contains("tw worker start"));
+        assert!(!md.contains("tw worker status"));
 
         assert!(ws.remove_item(&item.name).is_err(), "worker still exists");
     }
@@ -2151,6 +2166,8 @@ start_url = "http://localhost:5173/home"
             "`tw pr resolve <pr> <comment id> [--body-file -]`",
             "rather than with a top-level `gh pr comment`",
             "`owner/repo#n`",
+            "- `tw worker start`: set this worker's issue's Status to In Progress\n",
+            "- `tw worker status \"<status>\"`: set its Status on the project's board\n",
         ] {
             assert!(md.contains(text), "{text}");
         }
@@ -2745,6 +2762,8 @@ run = "{sleep}"
             "tw subtask assign",
             "tw subtask status",
             "tw subtask start",
+            "tw worker status",
+            "tw worker start",
             "tw issue",
             "tw pr threads",
         ] {
@@ -2756,6 +2775,12 @@ run = "{sleep}"
         assert!(
             !allow.iter().any(|r| r.ends_with("(tw subtask *)")),
             "each tw subtask command needs its own rule: {allow:?}"
+        );
+        assert!(
+            !allow
+                .iter()
+                .any(|r| r.ends_with("(tw worker *)") || r.ends_with("(tw worker rm *)")),
+            "tw worker rm and the rest still prompt: {allow:?}"
         );
         assert!(!allow.iter().any(|r| r.starts_with("mcp__")));
 
