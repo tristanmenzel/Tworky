@@ -23,7 +23,7 @@ use tauri::{AppHandle, Manager};
 use tworky_browser::diagnostics::{
     self, ConsoleEntry, Diagnostics, Level, Outcome, Part, Request as NetworkRequest, WITHHELD,
 };
-use tworky_browser::interact::{self, Button, KeyPress, Target, WaitCondition};
+use tworky_browser::interact::{self, Button, KeyPress, Pointer, Target, WaitCondition};
 use tworky_browser::snapshot::parse_ref;
 use tworky_browser::viewport::{MAX_SIZE, MIN_SIZE, Viewport};
 use tworky_core::activity::{self, AccountRequest, Handover};
@@ -231,11 +231,11 @@ impl TworkyMcp {
         &self,
         ctx: &RequestContext<RoleServer>,
         id: u64,
-        action: impl AsyncFnOnce(&host::TabCdp, bool) -> Result<Value, String>,
+        action: impl AsyncFnOnce(&host::TabCdp, Pointer) -> Result<Value, String>,
     ) -> Result<Reply, String> {
         let (tab, cdp) = self.tab(ctx, id)?;
         let page = page(&cdp, &tab);
-        page.act(action(&cdp, page.viewport.mobile()))
+        page.act(action(&cdp, page.pointer()))
             .await
             .map(Reply::Json)
     }
@@ -1096,8 +1096,8 @@ impl TworkyMcp {
             let target = Target::required(args.reference.as_deref(), args.x, args.y)?;
             let button = Button::parse(args.button.as_deref())?;
             let double = args.double.unwrap_or(false);
-            self.act(&ctx, args.tab, async |cdp, mobile| {
-                interact::click(cdp, target, button, double, mobile).await
+            self.act(&ctx, args.tab, async |cdp, pointer| {
+                interact::click(cdp, target, button, double, pointer).await
             })
             .await
         }
@@ -1119,8 +1119,8 @@ impl TworkyMcp {
             let to = Target::required(args.to_ref.as_deref(), args.to_x, args.to_y)
                 .map_err(|e| format!("to: {e}"))?;
             let steps = args.steps.unwrap_or(10).clamp(1, 200);
-            self.act(&ctx, args.tab, async |cdp, mobile| {
-                interact::drag(cdp, from, to, steps, mobile).await
+            self.act(&ctx, args.tab, async |cdp, pointer| {
+                interact::drag(cdp, from, to, steps, pointer).await
             })
             .await
         }
@@ -1138,8 +1138,8 @@ impl TworkyMcp {
     ) -> Result<CallToolResult, McpError> {
         let result = async {
             let target = Target::required(args.reference.as_deref(), args.x, args.y)?;
-            self.act(&ctx, args.tab, async |cdp, _| {
-                interact::hover(cdp, target).await
+            self.act(&ctx, args.tab, async |cdp, pointer| {
+                interact::hover(cdp, target, pointer).await
             })
             .await
         }
@@ -1159,8 +1159,8 @@ impl TworkyMcp {
         let result = async {
             let target = Target::from_args(args.reference.as_deref(), args.x, args.y)?;
             let (clear, submit) = (args.clear.unwrap_or(false), args.submit.unwrap_or(false));
-            self.act(&ctx, args.tab, async |cdp, mobile| {
-                interact::type_text(cdp, target, &args.text, clear, submit, mobile).await
+            self.act(&ctx, args.tab, async |cdp, pointer| {
+                interact::type_text(cdp, target, &args.text, clear, submit, pointer).await
             })
             .await
         }
@@ -1202,8 +1202,8 @@ impl TworkyMcp {
             if delta_x == 0.0 && delta_y == 0.0 && !matches!(target, Some(Target::Ref(_))) {
                 return Err("give delta_x or delta_y, or a ref to scroll into view".to_string());
             }
-            self.act(&ctx, args.tab, async |cdp, _| {
-                interact::scroll(cdp, target, delta_x, delta_y).await
+            self.act(&ctx, args.tab, async |cdp, pointer| {
+                interact::scroll(cdp, target, delta_x, delta_y, pointer).await
             })
             .await
         }

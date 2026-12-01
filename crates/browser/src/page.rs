@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::cdp::{self, Cdp, evaluate};
 use crate::diagnostics::{Diagnostics, Part, cut_url, redact};
-use crate::interact::{self, WaitCondition};
+use crate::interact::{self, Pointer, WaitCondition};
 use crate::login::{self, Account, LoginField, LoginMessage};
 use crate::snapshot;
 use crate::urls::normalize_url;
@@ -161,6 +161,7 @@ pub struct Page<'a, C: Cdp> {
     pub cdp: &'a C,
     pub events: &'a PageEvents,
     pub viewport: Viewport,
+    pub input_scale: f64,
 }
 
 fn names(list: &Value, key: Option<&str>) -> Value {
@@ -183,6 +184,13 @@ fn merge(mut into: Value, from: Value) -> Value {
 }
 
 impl<C: Cdp> Page<'_, C> {
+    pub fn pointer(&self) -> Pointer {
+        Pointer {
+            mobile: self.viewport.mobile(),
+            scale: self.input_scale,
+        }
+    }
+
     pub async fn state(&self, still_loading: bool) -> Value {
         let title = evaluate(self.cdp, "document.title")
             .await
@@ -544,6 +552,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         let host = events.clone();
         let loader = tokio::spawn(async move {
@@ -571,6 +580,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         let state = page.reload().await.unwrap();
         assert_eq!(state["still_loading"], true);
@@ -584,6 +594,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         assert!(page.navigate("file:///etc/passwd").await.is_err());
         assert!(cdp.methods().is_empty());
@@ -598,6 +609,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         assert!(page.go_back().await.is_err());
     }
@@ -611,6 +623,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         let result = page
             .act(async {
@@ -637,6 +650,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         let error = page
             .sign_in(
@@ -661,6 +675,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         let outcome = page
             .sign_in(&account(), true, || true, || Ok(Some("s3cret".into())))
@@ -686,6 +701,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         let error = page
             .sign_in(&account(), true, || true, || Ok(None))
@@ -715,6 +731,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         let state = page
             .wait_for(&WaitCondition::Text("Done".into()), Duration::from_secs(1))
@@ -733,6 +750,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         let read = page.read_page(3).await.unwrap();
         assert_eq!(read["text"], "abc");
@@ -771,6 +789,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         let listing = page.list_storage().await;
         assert_eq!(
@@ -803,6 +822,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         page.list_storage().await;
         assert_eq!(
@@ -836,6 +856,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         let listing = page.list_storage().await;
         assert_eq!(listing["local_storage"], Value::Null);
@@ -861,6 +882,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         let listing = page.list_storage().await;
         assert_eq!(listing["cookies"], json!(["sid", "pref"]));
@@ -897,6 +919,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         let started = tokio::time::Instant::now();
         let listing = page.list_storage().await;
@@ -924,6 +947,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         page.list_storage().await;
         assert_eq!(cdp.params("Network.getCookies"), [json!({})]);
@@ -956,6 +980,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         page.prepare(send_metrics(&page)).await.unwrap();
         assert!(cdp.methods().contains(&"Log.enable".to_string()));
@@ -978,6 +1003,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: viewport::PHONE,
+            input_scale: 1.0,
         };
         page.prepare(send_metrics(&page)).await.unwrap();
         assert_eq!(
@@ -1018,6 +1044,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         page.prepare(send_metrics(&page)).await.unwrap();
         let calls = cdp.params("Network.enable");
@@ -1046,6 +1073,7 @@ mod tests {
             cdp: &cdp,
             events: &events,
             viewport: Viewport::Fit,
+            input_scale: 1.0,
         };
         page.prepare(send_metrics(&page)).await.unwrap();
         assert!(
