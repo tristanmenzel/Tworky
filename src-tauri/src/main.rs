@@ -526,20 +526,23 @@ async fn job_output(
     offset: Option<u64>,
 ) -> CmdResult<tworky_core::claude_config::OutputChunk> {
     blocking(move || {
-        let temp = std::env::temp_dir();
-        let mut roots = vec![temp.clone()];
-        if !path.starts_with(&temp) {
-            let workers = Paths::resolve()
-                .and_then(|paths| tworky_core::state::State::open(&paths.state_db()))
-                .and_then(|state| state.list())
-                .map_err(err)?;
-            roots.extend(
-                workers
-                    .iter()
-                    .map(|w| tworky_core::worker::claude_tmp_dir(&w.dir)),
-            );
-        }
-        tworky_core::claude_config::read_output(&path, &roots, offset).map_err(err)
+        let roots = || {
+            let temp = std::env::temp_dir();
+            let mut roots = vec![temp.clone()];
+            if !path.starts_with(&temp)
+                && let Ok(workers) = Paths::resolve()
+                    .and_then(|paths| tworky_core::state::State::open(&paths.state_db()))
+                    .and_then(|state| state.list())
+            {
+                roots.extend(
+                    workers
+                        .iter()
+                        .map(|w| tworky_core::worker::claude_tmp_dir(&w.dir)),
+                );
+            }
+            roots
+        };
+        tworky_core::claude_config::read_output(&path, roots, offset).map_err(err)
     })
     .await
 }

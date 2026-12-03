@@ -209,14 +209,19 @@ pub fn is_task_output(path: &Path, roots: &[PathBuf]) -> bool {
 }
 
 /// Reads a background task's output from `offset`, or the last part of it when `offset` is
-/// `None`. Only task output files under `roots` (see `is_task_output`) and service logs are read.
-/// A character split by the end of the read is left for the next one.
-pub fn read_output(path: &Path, roots: &[PathBuf], offset: Option<u64>) -> Result<OutputChunk> {
+/// `None`. Only service logs and task output files under the roots `roots` gives (see
+/// `is_task_output`) are read; `roots` isn't called for a service log. A character split by the
+/// end of the read is left for the next one.
+pub fn read_output(
+    path: &Path,
+    roots: impl FnOnce() -> Vec<PathBuf>,
+    offset: Option<u64>,
+) -> Result<OutputChunk> {
     use std::io::{Read, Seek, SeekFrom};
 
     let service_log =
-        || crate::config::Paths::resolve().is_ok_and(|paths| crate::services::is_log(&paths, path));
-    if !is_task_output(path, roots) && !service_log() {
+        crate::config::Paths::resolve().is_ok_and(|paths| crate::services::is_log(&paths, path));
+    if !service_log && !is_task_output(path, &roots()) {
         bail!(
             "{} is not a Claude task output file or service log",
             path.display()

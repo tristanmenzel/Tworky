@@ -193,8 +193,7 @@ fn prepare_claude_tmp_dir(worker_dir: &Path) -> Result<PathBuf> {
     let ignore = dir.join(".ignore");
     if !ignore.exists() {
         // Anchored rather than `*`, which would hide the scratchpad even from a Grep aimed at it.
-        std::fs::write(&ignore, "/claude/\n/.ignore\n")
-            .with_context(|| format!("writing {}", ignore.display()))?;
+        std::fs::write(&ignore, "/*\n").with_context(|| format!("writing {}", ignore.display()))?;
     }
     Ok(dir)
 }
@@ -2930,7 +2929,7 @@ run = "{sleep}"
         assert!(tmp.is_dir());
         assert_eq!(
             std::fs::read_to_string(tmp.join(".ignore")).unwrap(),
-            "/claude/\n/.ignore\n"
+            "/*\n"
         );
         assert!(!worker_env(&w).contains_key("CLAUDE_CODE_TMPDIR"));
     }
