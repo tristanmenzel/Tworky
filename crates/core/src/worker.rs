@@ -181,6 +181,24 @@ fn write_graft_settings(dir: &Path) -> Result<()> {
     .with_context(|| format!("writing {}", file.display()))
 }
 
+/// Where a worker's sessions keep Claude Code's temp files (`CLAUDE_CODE_TMPDIR`), so cleanup
+/// removes them with the worker.
+pub fn claude_tmp_dir(worker_dir: &Path) -> PathBuf {
+    worker_dir.join(".tmp")
+}
+
+fn prepare_claude_tmp_dir(worker_dir: &Path) -> Result<PathBuf> {
+    let dir = claude_tmp_dir(worker_dir);
+    std::fs::create_dir_all(&dir)?;
+    let ignore = dir.join(".ignore");
+    if !ignore.exists() {
+        // Anchored rather than `*`, which would hide the scratchpad even from a Grep aimed at it.
+        std::fs::write(&ignore, "/claude/\n/.ignore\n")
+            .with_context(|| format!("writing {}", ignore.display()))?;
+    }
+    Ok(dir)
+}
+
 /// The name sessions see Tworky's browser MCP server under.
 pub const MCP_SERVER: &str = "TworkyWeb";
 
@@ -858,6 +876,7 @@ impl Workspace {
         let project = self.project_of(&w)?;
         let cwd = self.session_cwd(&w)?;
         write_graft_settings(&w.dir)?;
+        let tmp = prepare_claude_tmp_dir(&w.dir)?;
         let mut replaced_missing = false;
         if w.claude_started
             && let Some(home) = &self.claude_home
@@ -888,11 +907,16 @@ impl Workspace {
                 "auto".into(),
             ]);
         }
+        let mut env = worker_env(&w);
+        env.insert(
+            "CLAUDE_CODE_TMPDIR".into(),
+            tmp.to_string_lossy().into_owned(),
+        );
         Ok(Launch {
             program: self.config.app.claude[0].clone(),
             args,
             cwd,
-            env: worker_env(&w),
+            env,
             replaced_missing,
         })
     }
@@ -2891,6 +2915,24 @@ run = "{sleep}"
         let resumed = hooks(&ws.launch(&w.id, None).unwrap());
         assert_eq!(resumed.len(), 3);
         assert!(resumed[2].contains("run tw worker setup"));
+    }
+
+    #[test]
+    fn launch_keeps_claude_temp_files_in_the_worker_folder() {
+        let (_d, ws) = workspace();
+        let w = ws.plan(&index(), "T").unwrap();
+        let launch = ws.launch(&w.id, None).unwrap();
+        let tmp = w.dir.join(".tmp");
+        assert_eq!(
+            launch.env["CLAUDE_CODE_TMPDIR"],
+            tmp.to_string_lossy().as_ref()
+        );
+        assert!(tmp.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(tmp.join(".ignore")).unwrap(),
+            "/claude/\n/.ignore\n"
+        );
+        assert!(!worker_env(&w).contains_key("CLAUDE_CODE_TMPDIR"));
     }
 
     #[test]

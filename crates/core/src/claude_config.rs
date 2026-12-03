@@ -188,19 +188,35 @@ pub struct OutputChunk {
 /// How much of an output file a first read shows, and the most one read returns.
 const OUTPUT_TAIL: u64 = 256 * 1024;
 
+/// Whether `path` is a `.output` file in Claude Code's temp folder under one of `roots`: `claude`
+/// on Windows, `claude-<uid>` on Unix.
+pub fn is_task_output(path: &Path, roots: &[PathBuf]) -> bool {
+    let claude_folder = |c: Component| {
+        let name = c.as_os_str().to_string_lossy();
+        name == "claude"
+            || name
+                .strip_prefix("claude-")
+                .is_some_and(|uid| !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit()))
+    };
+    path.extension().is_some_and(|e| e == "output")
+        && !path.components().any(|c| c == Component::ParentDir)
+        && roots.iter().any(|root| {
+            path.strip_prefix(root)
+                .ok()
+                .and_then(|rest| rest.components().next())
+                .is_some_and(claude_folder)
+        })
+}
+
 /// Reads a background task's output from `offset`, or the last part of it when `offset` is
-/// `None`. Only files Claude Code writes task output to are read. A character split by the end of
-/// the read is left for the next one.
-pub fn read_output(path: &Path, offset: Option<u64>) -> Result<OutputChunk> {
+/// `None`. Only task output files under `roots` (see `is_task_output`) and service logs are read.
+/// A character split by the end of the read is left for the next one.
+pub fn read_output(path: &Path, roots: &[PathBuf], offset: Option<u64>) -> Result<OutputChunk> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let tasks_root = std::env::temp_dir().join("claude");
-    let task_output = path.extension().is_some_and(|e| e == "output")
-        && path.starts_with(&tasks_root)
-        && !path.components().any(|c| c == Component::ParentDir);
     let service_log =
         || crate::config::Paths::resolve().is_ok_and(|paths| crate::services::is_log(&paths, path));
-    if !task_output && !service_log() {
+    if !is_task_output(path, roots) && !service_log() {
         bail!(
             "{} is not a Claude task output file or service log",
             path.display()
@@ -316,6 +332,42 @@ mod tests {
                 project_key(Path::new("/work/acme/327-x/.")),
                 "/work/acme/327-x"
             );
+        }
+    }
+
+    #[test]
+    fn task_output_must_be_in_claude_temp_folder_under_a_root() {
+        let worker_tmp = Path::new("work").join("acme").join("1-x").join(".tmp");
+        let temp = std::env::temp_dir();
+        let roots = [temp.clone(), worker_tmp.clone()];
+        let windows = Path::new("claude")
+            .join("C--work-acme-1-x")
+            .join("s")
+            .join("tasks")
+            .join("b1.output");
+        let unix = Path::new("claude-501")
+            .join("-work-acme-1-x")
+            .join("s")
+            .join("tasks")
+            .join("b1.output");
+        for root in &roots {
+            assert!(is_task_output(&root.join(&windows), &roots), "{root:?}");
+            assert!(is_task_output(&root.join(&unix), &roots), "{root:?}");
+        }
+
+        let rejected = [
+            worker_tmp.join("claude").join("tasks").join("b1.log"),
+            worker_tmp
+                .join("claude")
+                .join("..")
+                .join("..")
+                .join("secret.output"),
+            worker_tmp.join("claudex").join("tasks").join("b1.output"),
+            temp.join("claude-").join("tasks").join("b1.output"),
+            Path::new("elsewhere").join(&windows),
+        ];
+        for path in rejected {
+            assert!(!is_task_output(&path, &roots), "{path:?}");
         }
     }
 
