@@ -188,8 +188,8 @@ pub struct OutputChunk {
 /// How much of an output file a first read shows, and the most one read returns.
 const OUTPUT_TAIL: u64 = 256 * 1024;
 
-/// Whether `path` is a `.output` file in Claude Code's temp folder under one of `roots`: `claude`
-/// on Windows, `claude-<uid>` on Unix.
+/// Whether `path` is a `.output` file in Claude Code's temp folder directly under one of `roots`.
+/// Claude Code names that folder `claude` on Windows and `claude-<uid>` on Unix.
 pub fn is_task_output(path: &Path, roots: &[PathBuf]) -> bool {
     let claude_folder = |c: Component| {
         let name = c.as_os_str().to_string_lossy();
@@ -209,9 +209,9 @@ pub fn is_task_output(path: &Path, roots: &[PathBuf]) -> bool {
 }
 
 /// Reads a background task's output from `offset`, or the last part of it when `offset` is
-/// `None`. Only service logs and task output files under the roots `roots` gives (see
-/// `is_task_output`) are read; `roots` isn't called for a service log. A character split by the
-/// end of the read is left for the next one.
+/// `None`. Only service logs and task output files under `roots` (see `is_task_output`) are
+/// read; `roots` is called only when `path` isn't a service log. A character split by the end of
+/// the read is left for the next one.
 pub fn read_output(
     path: &Path,
     roots: impl FnOnce() -> Vec<PathBuf>,
