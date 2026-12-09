@@ -117,6 +117,15 @@ export interface Job {
   output: string | null
 }
 
+/** A plan or research report Claude wrote for a worker. */
+export interface Doc {
+  path: string
+  label: string
+  kind: 'plan' | 'research' | 'plan_mode'
+}
+
+export type DocRead = { state: 'missing' } | { state: 'unchanged' } | { state: 'text'; text: string; hash: string }
+
 export interface OutputChunk {
   text: string
   offset: number
@@ -540,6 +549,9 @@ export const api = {
   workerLog: (id: string) => invoke<string[]>('worker_log', { id }),
   jobs: () => invoke<Record<string, Job[]>>('list_jobs'),
   stopJob: (id: string, pid: number) => invoke<void>('stop_job', { id, pid }),
+  docs: () => invoke<Record<string, Doc[]>>('list_docs'),
+  readDoc: (id: string, path: string, since: string | null) => invoke<DocRead>('read_doc', { id, path, since }),
+  revealDoc: (id: string, path: string) => invoke<void>('reveal_doc', { id, path }),
   workerLocal: (id: string) => invoke<LocalStatus>('worker_local', { id }),
   stopService: (id: string, name: string) => invoke<void>('stop_service', { id, name }),
   stopStack: (id: string) => invoke<void>('stop_stack', { id }),

@@ -11,6 +11,7 @@
     type Activity,
     type AddOutcome,
     type BrowserTabView,
+    type Doc,
     type Handover,
     type AccountRequest,
     type Phase,
@@ -28,6 +29,7 @@
   import CardDetail from './CardDetail.svelte'
   import ItemDetail from './ItemDetail.svelte'
   import JobView from './JobView.svelte'
+  import DocView from './DocView.svelte'
   import NewItemDialog from './NewItemDialog.svelte'
   import NewProjectDialog from './NewProjectDialog.svelte'
   import ProjectDetail from './ProjectDetail.svelte'
@@ -47,6 +49,7 @@
   import ConfirmDialog from './ConfirmDialog.svelte'
   import { overlay } from './overlay.svelte'
   import JobsMenu from './JobsMenu.svelte'
+  import DocsMenu from './DocsMenu.svelte'
   import ServicePickerDialog from './ServicePickerDialog.svelte'
   import CreateProfileDialog from './CreateProfileDialog.svelte'
   import type { ServiceLink } from './ServiceList.svelte'
@@ -77,6 +80,19 @@
     tab: string
     worker: Worker
     job: Job
+  }
+
+  interface DocTab {
+    tab: string
+    worker: Worker
+    doc: Doc
+  }
+
+  interface DocGroup {
+    worker: Worker
+    tabs: DocTab[]
+    all: DocTab[]
+    hidden: Set<string>
   }
 
   type View = 'items' | 'workers' | 'projects'
@@ -114,6 +130,10 @@
   const liveSessionCount = $derived(workers.filter((w) => w.session_alive && !exited[w.id]).length)
   let logs = $state<Record<string, string[]>>({})
   let jobs = $state<Record<string, Job[]>>({})
+  let docs = $state<Record<string, Doc[]>>({})
+  let docsRequest = 0
+  let docsApplied = 0
+  let hiddenDocs = $state<Record<string, string[]>>({})
   let local = $state<Record<string, LocalStatus>>({})
   let localFailed = $state<Record<string, boolean>>({})
   const localRequests: Record<string, number> = {}
@@ -211,6 +231,21 @@
   const jobEntry = (j: JobTab) => ({ tab: j.tab, command: j.job.command, memory_bytes: j.job.memory_bytes })
   const itemJobs = $derived(jobTabs(workers.filter((w) => selectedId && workItemOf(w) === selectedId)))
   const strayJobs = $derived(jobTabs(workers.filter((w) => !workItemOf(w))))
+  const docTab = (workerId: string, path: string) => `doc:${workerId}:${path}`
+  const docGroups = (ws: Worker[]): DocGroup[] =>
+    ws.flatMap((w) => {
+      const list = docs[w.id]
+      if (!list?.length) return []
+      const hidden = new Set(hiddenDocsOf(w))
+      const all = list.map((doc) => ({ tab: docTab(w.id, doc.path), worker: w, doc }))
+      return [{ worker: w, tabs: all.filter((d) => !hidden.has(d.doc.path)), all, hidden }]
+    })
+  const docEntries = (g: DocGroup) =>
+    g.all.map((d) => ({ tab: d.tab, label: d.doc.label, path: d.doc.path, hidden: g.hidden.has(d.doc.path) }))
+  const itemDocGroups = $derived(docGroups(workers.filter((w) => selectedId && workItemOf(w) === selectedId)))
+  const strayDocGroups = $derived(docGroups(workers.filter((w) => !workItemOf(w))))
+  const itemDocs = $derived(itemDocGroups.flatMap((g) => g.tabs))
+  const strayDocs = $derived(strayDocGroups.flatMap((g) => g.tabs))
   const webTab = (t: BrowserTabView) => `web:${t.id}`
   const browserWorkItem = (t: BrowserTabView) => {
     const w = workerById(t.worker)
@@ -221,6 +256,7 @@
   const activeItemTab = $derived(
     itemTerminals.some((w) => w.id === itemTab) ||
       itemJobs.some((j) => j.tab === itemTab) ||
+      itemDocs.some((d) => d.tab === itemTab) ||
       itemBrowsers.some((t) => webTab(t) === itemTab)
       ? itemTab
       : 'overview',
@@ -228,6 +264,7 @@
   const activeWorkersTab = $derived(
     strayTerminals.some((w) => w.id === workersTab) ||
       strayJobs.some((j) => j.tab === workersTab) ||
+      strayDocs.some((d) => d.tab === workersTab) ||
       strayBrowsers.some((t) => webTab(t) === workersTab)
       ? workersTab
       : 'list',
@@ -246,6 +283,13 @@
       ? itemJobs.find((j) => j.tab === activeItemTab)
       : view === 'workers'
         ? strayJobs.find((j) => j.tab === activeWorkersTab)
+        : undefined,
+  )
+  const shownDoc = $derived(
+    view === 'items'
+      ? itemDocs.find((d) => d.tab === activeItemTab)
+      : view === 'workers'
+        ? strayDocs.find((d) => d.tab === activeWorkersTab)
         : undefined,
   )
 
@@ -381,6 +425,75 @@
     } catch {
       // A failed process snapshot only leaves the job tabs as they were.
     }
+  }
+
+  async function loadDocs() {
+    const request = ++docsRequest
+    try {
+      const loaded = await api.docs()
+      if (request <= docsApplied) return
+      docsApplied = request
+      itemTab = followDoc(itemTab, docs, loaded) ?? 'overview'
+      workersTab = followDoc(workersTab, docs, loaded) ?? 'list'
+      docs = loaded
+    } catch (e) {
+      console.error('Loading docs failed', e)
+    }
+  }
+
+  const folderOf = (path: string) => path.slice(0, Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')))
+
+  /** The tab to keep selected once `after` replaces `before`: `tab` itself, the doc it was renamed to, or null when it's gone. */
+  function followDoc(tab: string, before: Record<string, Doc[]>, after: Record<string, Doc[]>): string | null {
+    for (const [id, list] of Object.entries(before)) {
+      const doc = list.find((d) => docTab(id, d.path) === tab)
+      if (!doc) continue
+      const now = after[id] ?? []
+      if (now.some((d) => d.path === doc.path)) return tab
+      const added = now.filter((d) => !list.some((o) => o.path === d.path) && folderOf(d.path) === folderOf(doc.path))
+      const w = workerById(id)
+      if (added.length !== 1 || !w || hiddenDocsOf(w).includes(added[0].path)) return null
+      return docTab(id, added[0].path)
+    }
+    return tab
+  }
+
+  const hiddenDocsKey = (w: Worker) => `tworky.hiddenDocs.${w.id}.${w.created_at}`
+
+  function hiddenDocsOf(w: Worker): string[] {
+    const key = hiddenDocsKey(w)
+    if (key in hiddenDocs) return hiddenDocs[key]
+    try {
+      const parsed: unknown = JSON.parse(localStorage.getItem(key) ?? '[]')
+      return Array.isArray(parsed) ? parsed.filter((p) => typeof p === 'string') : []
+    } catch {
+      return []
+    }
+  }
+
+  function setHiddenDocs(w: Worker, paths: string[]) {
+    const key = hiddenDocsKey(w)
+    hiddenDocs[key] = paths
+    try {
+      localStorage.setItem(key, JSON.stringify(paths))
+    } catch {}
+  }
+
+  function hideDoc(d: DocTab) {
+    setHiddenDocs(d.worker, [...hiddenDocsOf(d.worker).filter((p) => p !== d.doc.path), d.doc.path])
+    if (itemTab === d.tab) itemTab = 'overview'
+    if (workersTab === d.tab) workersTab = 'list'
+  }
+
+  function showDoc(w: Worker, tab: string) {
+    const doc = docs[w.id]?.find((d) => docTab(w.id, d.path) === tab)
+    if (doc)
+      setHiddenDocs(
+        w,
+        hiddenDocsOf(w).filter((p) => p !== doc.path),
+      )
+    if (view === 'items') itemTab = tab
+    else workersTab = tab
   }
 
   async function loadLocal(ids: string[]) {
@@ -783,6 +896,7 @@
     loadItems()
     loadProjects()
     loadJobs()
+    loadDocs()
     loadMemoryChanges()
     api.browserTabs().then((tabs) => (browserTabs = tabs), showError)
     const timer = setInterval(refreshIssuesIfDue, DUE_CHECK_MS)
@@ -790,12 +904,14 @@
     const jobsTimer = setInterval(() => {
       if (document.hidden) return
       loadJobs()
+      loadDocs()
       pollLocal()
     }, JOBS_POLL_MS)
     const unlisten = [
       listen<string>('worker-changed', (e) => {
         loadWorkers()
         loadJobs()
+        loadDocs()
         if (view === 'workers' || selectedWorkerIds.includes(e.payload)) loadLocal([e.payload])
       }),
       listen<{ id: string; line: string }>('worker-log', (e) => {
@@ -877,6 +993,25 @@
     </button>
     <button class="close" aria-label="Close tab" onclick={() => closeBrowser(t.id)}>×</button>
   </div>
+{/snippet}
+
+{#snippet docTabs(groups: DocGroup[], current: string)}
+  {#each groups as g (g.worker.id)}
+    {#each g.tabs as d (d.tab)}
+      <div class="tab" class:active={current === d.tab}>
+        <button onclick={() => showDoc(g.worker, d.tab)} title={d.doc.path}>📄 {d.doc.label}</button>
+        <button class="close" aria-label="Close tab" title="Hide this doc" onclick={() => hideDoc(d)}>×</button>
+      </div>
+    {/each}
+    {#if g.tabs.length < g.all.length}
+      <DocsMenu
+        docs={docEntries(g)}
+        {current}
+        title={`${g.worker.id}'s docs`}
+        onSelect={(tab) => showDoc(g.worker, tab)}
+      />
+    {/if}
+  {/each}
 {/snippet}
 
 {#snippet jobTab(j: JobTab, active: boolean, show: () => void)}
@@ -1019,6 +1154,7 @@
           {:else if itemJobs.length > 1}
             <JobsMenu jobs={itemJobs.map(jobEntry)} current={activeItemTab} onSelect={(t) => (itemTab = t)} />
           {/if}
+          {@render docTabs(itemDocGroups, activeItemTab)}
           {#each itemBrowsers as t (t.id)}
             {@render browserTab(t, activeItemTab === webTab(t), () => (itemTab = webTab(t)))}
           {/each}
@@ -1032,6 +1168,7 @@
           {:else if strayJobs.length > 1}
             <JobsMenu jobs={strayJobs.map(jobEntry)} current={activeWorkersTab} onSelect={(t) => (workersTab = t)} />
           {/if}
+          {@render docTabs(strayDocGroups, activeWorkersTab)}
           {#each strayBrowsers as t (t.id)}
             {@render browserTab(t, activeWorkersTab === webTab(t), () => (workersTab = webTab(t)))}
           {/each}
@@ -1221,6 +1358,12 @@
         {#if shownJob}
           {#key shownJob.tab}
             <JobView worker={shownJob.worker} job={shownJob.job} onError={showError} />
+          {/key}
+        {/if}
+
+        {#if shownDoc}
+          {#key shownDoc.tab}
+            <DocView workerId={shownDoc.worker.id} path={shownDoc.doc.path} onError={showError} />
           {/key}
         {/if}
 
