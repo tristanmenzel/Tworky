@@ -117,7 +117,6 @@ export interface Job {
   output: string | null
 }
 
-/** A plan or research report Claude wrote for a worker. */
 export interface Doc {
   path: string
   label: string

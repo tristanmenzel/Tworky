@@ -12,7 +12,6 @@ pub enum DocKind {
     PlanMode,
 }
 
-/// A markdown file Claude wrote for this worker: a Graft plan or research report, or a plan-mode plan.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Doc {
     pub path: PathBuf,
@@ -42,7 +41,6 @@ struct Root {
     kind: DocKind,
 }
 
-/// The folders a worker's docs may come from, each checked to exist and canonicalised.
 pub struct Roots {
     graft: Vec<Root>,
     plans: Option<PathBuf>,
@@ -88,8 +86,6 @@ pub fn roots(worker_dir: &Path, worktree_dirs: &[PathBuf], claude_home: Option<&
     }
 }
 
-/// The plan file a PostToolUse hook's input wrote with Write or Edit, when the session was in plan
-/// mode and the file is a `.md` under `<claude_home>/plans/`, as spelt or once canonicalised.
 pub fn plan_file_from_hook(input: &serde_json::Value, claude_home: &Path) -> Option<PathBuf> {
     if input
         .get("hook_event_name")
@@ -121,8 +117,6 @@ fn strictly_inside(path: &Path, dir: &Path) -> bool {
     path != dir && path.starts_with(&dir)
 }
 
-/// The worker's docs: Graft files found under its roots plus recorded plan files that still exist,
-/// de-duplicated and sorted by path.
 pub fn list(roots: &Roots, plan_files: &[PathBuf]) -> Vec<Doc> {
     let mut docs = Vec::new();
     for root in &roots.graft {
@@ -196,7 +190,6 @@ fn has_parent_dir(path: &Path) -> bool {
     path.components().any(|c| c == Component::ParentDir)
 }
 
-/// Native separators, an upper-case drive letter and no `.` components.
 pub fn normalise(path: &Path) -> PathBuf {
     let text = path.to_string_lossy();
     let mut text = if cfg!(windows) {
@@ -213,8 +206,7 @@ pub fn normalise(path: &Path) -> PathBuf {
         .collect()
 }
 
-/// The form paths are compared in: normalised, and lower-cased on Windows, whose file systems
-/// ignore case.
+/// Lower-cased on Windows because its file systems ignore case.
 fn folded(path: &Path) -> PathBuf {
     let path = normalise(path);
     if cfg!(windows) {
@@ -228,10 +220,8 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     folded(a) == folded(b)
 }
 
-/// The file behind `path`, canonicalised, when it is one of the worker's docs; `None` when an
-/// authorised path no longer exists. Authorised means a `.md` path under a Graft root or recorded
-/// in `plan_files`, whose canonical form is a regular `.md` file inside the canonical form of the
-/// root that authorised it: that Graft root, or `<claude_home>/plans` for a recorded one.
+/// The canonical file must also be a `.md` inside the canonical root that authorised `path`, so a
+/// symlink can't point a doc outside it.
 pub fn check(roots: &Roots, plan_files: &[PathBuf], path: &Path) -> Result<Option<PathBuf>> {
     let key = folded(path);
     let mut allowed: Vec<&PathBuf> = roots
@@ -258,7 +248,6 @@ pub fn check(roots: &Roots, plan_files: &[PathBuf], path: &Path) -> Result<Optio
     Ok(Some(canonical))
 }
 
-/// Reads a doc, or reports it unchanged when its content hash is still `since`.
 pub fn read(
     roots: &Roots,
     plan_files: &[PathBuf],

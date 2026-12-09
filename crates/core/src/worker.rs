@@ -854,7 +854,6 @@ impl Workspace {
         Ok(out)
     }
 
-    /// The plans and research reports Claude wrote in each worker, for workers that have any.
     pub fn docs(&self, workers: &[WorkerRecord]) -> HashMap<String, Vec<docs::Doc>> {
         workers
             .iter()
@@ -866,7 +865,6 @@ impl Workspace {
             .collect()
     }
 
-    /// What `docs::read` checks a worker's doc paths against, worked out afresh on each call.
     pub fn doc_access(&self, w: &WorkerRecord) -> (docs::Roots, Vec<PathBuf>) {
         let worktrees: Vec<PathBuf> = w.worktrees.iter().map(|t| w.dir.join(&t.repo)).collect();
         (
@@ -880,7 +878,6 @@ impl Workspace {
         docs::read(&roots, &plan_files, path, since)
     }
 
-    /// Fails unless `path` is one of the worker's docs and still exists.
     pub fn check_doc(&self, id: &str, path: &Path) -> Result<()> {
         let (roots, plan_files) = self.doc_access(&self.worker(id)?);
         match docs::check(&roots, &plan_files, path)? {

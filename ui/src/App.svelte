@@ -443,7 +443,7 @@
 
   const folderOf = (path: string) => path.slice(0, Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\')))
 
-  /** The tab to keep selected once `after` replaces `before`: `tab` itself, the doc it was renamed to, or null when it's gone. */
+  /** A doc gone from `after` is taken as renamed to the one new doc in its folder. */
   function followDoc(tab: string, before: Record<string, Doc[]>, after: Record<string, Doc[]>): string | null {
     for (const [id, list] of Object.entries(before)) {
       const doc = list.find((d) => docTab(id, d.path) === tab)
