@@ -10,6 +10,7 @@ use crate::accounts;
 use crate::claude_config;
 use crate::config::{AccountConfig, Config, Hook, ProjectConfig, RepoConfig};
 use crate::conversations::{self, Conversation};
+use crate::docs;
 use crate::git;
 use crate::github::{self, PullRequest};
 use crate::hierarchy::{Issue, IssueIndex};
@@ -124,6 +125,15 @@ pub(crate) fn session_settings(
             "StopFailure": report("idle --stop"),
         }
     });
+    if session.is_none() {
+        settings["hooks"]["PostToolUse"]
+            .as_array_mut()
+            .expect("PostToolUse is a list")
+            .push(serde_json::json!({
+                "matcher": "Write|Edit",
+                "hooks": [{ "type": "command", "command": "tw session-doc --from-hook || true" }],
+            }));
+    }
     let mut allow = shell_rules(&UNPROMPTED_GITHUB_COMMANDS);
     if browser {
         allow.push(format!("mcp__{MCP_SERVER}"));
@@ -842,6 +852,38 @@ impl Workspace {
             out.insert(w.id.clone(), jobs);
         }
         Ok(out)
+    }
+
+    pub fn docs(&self, workers: &[WorkerRecord]) -> HashMap<String, Vec<docs::Doc>> {
+        workers
+            .iter()
+            .filter_map(|w| {
+                let (roots, plan_files) = self.doc_access(w);
+                let found = docs::list(&roots, &plan_files);
+                (!found.is_empty()).then(|| (w.id.clone(), found))
+            })
+            .collect()
+    }
+
+    pub fn doc_access(&self, w: &WorkerRecord) -> (docs::Roots, Vec<PathBuf>) {
+        let worktrees: Vec<PathBuf> = w.worktrees.iter().map(|t| w.dir.join(&t.repo)).collect();
+        (
+            docs::roots(&w.dir, &worktrees, self.claude_home.as_deref()),
+            crate::activity::plan_files(&self.config.paths, &w.id),
+        )
+    }
+
+    pub fn read_doc(&self, id: &str, path: &Path, since: Option<&str>) -> Result<docs::DocRead> {
+        let (roots, plan_files) = self.doc_access(&self.worker(id)?);
+        docs::read(&roots, &plan_files, path, since)
+    }
+
+    pub fn check_doc(&self, id: &str, path: &Path) -> Result<()> {
+        let (roots, plan_files) = self.doc_access(&self.worker(id)?);
+        match docs::check(&roots, &plan_files, path)? {
+            Some(_) => Ok(()),
+            None => bail!("{} no longer exists", path.display()),
+        }
     }
 
     /// Stops these workers' Claude sessions and their jobs, leaving the stacks running.
@@ -3072,6 +3114,81 @@ run = "{sleep}"
         assert!(command(&post[0]).contains("tw session-state working"));
         assert_eq!(post[1]["matcher"], "ExitPlanMode");
         assert_eq!(command(&post[1]), phase);
+        assert!(!settings.to_string().contains("session-doc"));
+    }
+
+    #[test]
+    fn worker_launches_record_plan_mode_plans() {
+        let settings: Value = serde_json::from_str(&session_settings(
+            "acme",
+            Path::new("m.md"),
+            false,
+            false,
+            None,
+        ))
+        .unwrap();
+        let post = settings["hooks"]["PostToolUse"].as_array().unwrap();
+        assert_eq!(post.len(), 3);
+        assert_eq!(post[2]["matcher"], "Write|Edit");
+        assert_eq!(
+            post[2]["hooks"][0]["command"],
+            "tw session-doc --from-hook || true"
+        );
+    }
+
+    #[test]
+    fn a_plan_mode_plan_recorded_by_the_hook_is_one_of_the_workers_docs() {
+        let (_dir, ws) = workspace();
+        let mut w = ws.plan(&index(), "T").unwrap();
+        w.worktrees.push(WorktreeRecord {
+            repo: "platform".into(),
+            branch: w.branch.clone(),
+            origin: BranchOrigin::New,
+        });
+        ws.state.save(&w).unwrap();
+        let home = ws.claude_home.clone().unwrap();
+        let plan = home.join("plans").join("gentle-fox.md");
+        let graft = w
+            .dir
+            .join("platform")
+            .join(".claude")
+            .join("graft")
+            .join("plans")
+            .join("repo.md");
+        for file in [&plan, &graft] {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "# Plan").unwrap();
+        }
+        let input = json!({
+            "hook_event_name": "PostToolUse",
+            "tool_name": "Write",
+            "permission_mode": "plan",
+            "tool_input": { "file_path": plan.to_string_lossy().replace('\\', "/") },
+        });
+        let recorded = docs::plan_file_from_hook(&input, &home).unwrap();
+        crate::activity::add_plan_file(&ws.config.paths, &w.id, &recorded).unwrap();
+
+        let found = ws.docs(&ws.state.list().unwrap());
+        let labels: Vec<_> = found[&w.id]
+            .iter()
+            .map(|d| (d.label.as_str(), d.kind))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                ("gentle-fox", docs::DocKind::PlanMode),
+                ("repo", docs::DocKind::Plan)
+            ]
+        );
+        assert!(matches!(
+            ws.read_doc(&w.id, &plan, None).unwrap(),
+            docs::DocRead::Text { .. }
+        ));
+        ws.check_doc(&w.id, &graft).unwrap();
+        assert!(
+            ws.read_doc(&w.id, &home.join("plans").join("x.md"), None)
+                .is_err()
+        );
     }
 
     #[test]

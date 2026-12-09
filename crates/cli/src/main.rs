@@ -92,6 +92,15 @@ enum Command {
         #[arg(long = "worker", short = 'w', env = "TW_WORKER_ID")]
         id: String,
     },
+    /// Record a plan-mode plan a Write or Edit hook's input wrote, so it shows as one of the
+    /// worker's docs. Run by session hooks.
+    SessionDoc {
+        /// Read the hook's JSON input from stdin. Input that isn't a plan-mode plan changes nothing.
+        #[arg(long)]
+        from_hook: bool,
+        #[arg(long = "worker", short = 'w', env = "TW_WORKER_ID")]
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -563,6 +572,19 @@ fn main() -> Result<()> {
                 None => Ok(()),
             }
         }
+        Command::SessionDoc { from_hook, id } => {
+            anyhow::ensure!(from_hook, "pass --from-hook with the hook's input on stdin");
+            let Some(text) = hook_text().filter(|t| t.contains("\"plan\"")) else {
+                return Ok(());
+            };
+            let plan = parse_hook_input(&text).zip(tworky_core::claude_config::claude_home());
+            match plan
+                .and_then(|(input, home)| tworky_core::docs::plan_file_from_hook(&input, &home))
+            {
+                Some(path) => tworky_core::activity::add_plan_file(&Paths::resolve()?, &id, &path),
+                None => Ok(()),
+            }
+        }
         Command::Worker(cmd) => worker(cmd),
         Command::Worktree(cmd) => worktree(cmd),
         Command::Service(cmd) => service(cmd),
@@ -576,8 +598,12 @@ fn main() -> Result<()> {
     }
 }
 
-/// A terminal on stdin means a person ran the command, and reading it would block.
 fn hook_input() -> Option<serde_json::Value> {
+    parse_hook_input(&hook_text()?)
+}
+
+/// A terminal on stdin means a person ran the command, and reading it would block.
+fn hook_text() -> Option<String> {
     use std::io::{IsTerminal, Read};
     let mut stdin = std::io::stdin();
     if stdin.is_terminal() {
@@ -585,7 +611,7 @@ fn hook_input() -> Option<serde_json::Value> {
     }
     let mut text = String::new();
     stdin.read_to_string(&mut text).ok()?;
-    parse_hook_input(&text)
+    Some(text)
 }
 
 fn parse_hook_input(text: &str) -> Option<serde_json::Value> {

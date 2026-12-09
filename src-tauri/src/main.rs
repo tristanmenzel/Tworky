@@ -477,6 +477,39 @@ async fn list_jobs(
 }
 
 #[tauri::command]
+async fn list_docs() -> CmdResult<HashMap<String, Vec<tworky_core::docs::Doc>>> {
+    blocking(move || {
+        let ws = workspace()?;
+        let workers = ws.state.list().map_err(err)?;
+        Ok(ws.docs(&workers))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn read_doc(
+    id: String,
+    path: PathBuf,
+    since: Option<String>,
+) -> CmdResult<tworky_core::docs::DocRead> {
+    blocking(move || {
+        workspace()?
+            .read_doc(&id, &path, since.as_deref())
+            .map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn reveal_doc(id: String, path: PathBuf) -> CmdResult<()> {
+    blocking(move || {
+        workspace()?.check_doc(&id, &path).map_err(err)?;
+        tauri_plugin_opener::reveal_item_in_dir(&path).map_err(err)
+    })
+    .await
+}
+
+#[tauri::command]
 async fn stop_job(app: AppHandle, id: String, pid: u32) -> CmdResult<()> {
     blocking(move || {
         let ws = workspace()?;
@@ -1524,6 +1557,9 @@ fn main() {
             list_workers,
             worker_log,
             list_jobs,
+            list_docs,
+            read_doc,
+            reveal_doc,
             stop_job,
             worker_local,
             stop_service,
