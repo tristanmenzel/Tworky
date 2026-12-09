@@ -220,8 +220,9 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     folded(a) == folded(b)
 }
 
-/// The canonical file must also be a `.md` inside the canonical root that authorised `path`, so a
-/// symlink can't point a doc outside it.
+/// `Ok(None)` means `path` is authorised but its file no longer exists; an unauthorised path is an
+/// error. An existing file must also resolve to a `.md` inside the canonical root that authorised
+/// `path`, so a symlink can't point a doc outside it.
 pub fn check(roots: &Roots, plan_files: &[PathBuf], path: &Path) -> Result<Option<PathBuf>> {
     let key = folded(path);
     let mut allowed: Vec<&PathBuf> = roots

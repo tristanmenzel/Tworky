@@ -131,8 +131,8 @@
   let logs = $state<Record<string, string[]>>({})
   let jobs = $state<Record<string, Job[]>>({})
   let docs = $state<Record<string, Doc[]>>({})
-  let docsRequest = 0
-  let docsApplied = 0
+  let docsLoading = false
+  let docsPending = false
   let hiddenDocs = $state<Record<string, string[]>>({})
   let local = $state<Record<string, LocalStatus>>({})
   let localFailed = $state<Record<string, boolean>>({})
@@ -428,16 +428,25 @@
   }
 
   async function loadDocs() {
-    const request = ++docsRequest
+    if (docsLoading) {
+      docsPending = true
+      return
+    }
+    docsLoading = true
     try {
-      const loaded = await api.docs()
-      if (request <= docsApplied) return
-      docsApplied = request
-      itemTab = followDoc(itemTab, docs, loaded) ?? 'overview'
-      workersTab = followDoc(workersTab, docs, loaded) ?? 'list'
-      docs = loaded
-    } catch (e) {
-      console.error('Loading docs failed', e)
+      do {
+        docsPending = false
+        try {
+          const loaded = await api.docs()
+          itemTab = followDoc(itemTab, docs, loaded) ?? 'overview'
+          workersTab = followDoc(workersTab, docs, loaded) ?? 'list'
+          docs = loaded
+        } catch (e) {
+          console.error('Loading docs failed', e)
+        }
+      } while (docsPending)
+    } finally {
+      docsLoading = false
     }
   }
 
@@ -1362,6 +1371,7 @@
         {/if}
 
         {#if shownDoc}
+          <!-- DocView fixes its worker and path at mount, so the key is what remounts it for a different doc. -->
           {#key shownDoc.tab}
             <DocView workerId={shownDoc.worker.id} path={shownDoc.doc.path} onError={showError} />
           {/key}

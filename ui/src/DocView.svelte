@@ -15,7 +15,7 @@
 
   let scroller = $state<HTMLDivElement>()
   let text = $state<string | null>(null)
-  let missing = $state(false)
+  let notice = $state<string | null>(null)
 
   async function reveal() {
     try {
@@ -35,7 +35,7 @@
         try {
           const read = await api.readDoc(id, file, hash)
           if (closed) return
-          missing = read.state === 'missing'
+          notice = read.state === 'missing' ? 'This file no longer exists.' : null
           if (read.state === 'text') {
             const top = scroller?.scrollTop ?? 0
             hash = read.hash
@@ -44,9 +44,9 @@
             if (closed) return
             if (scroller) scroller.scrollTop = top
           }
-        } catch {
+        } catch (e) {
           if (closed) return
-          missing = true
+          notice = `Can't show this file: ${e}`
         }
       }
       timer = setTimeout(poll, POLL_MS)
@@ -65,12 +65,13 @@
     <button onclick={reveal}>Open folder</button>
   </div>
   <div class="body" bind:this={scroller}>
-    {#if missing}
-      <p class="muted">This file no longer exists.</p>
-    {:else if text === null}
-      <p class="muted">Loading…</p>
-    {:else}
+    {#if notice}
+      <p class="muted">{notice}</p>
+    {/if}
+    {#if text !== null}
       <Markdown source={text} empty="_This file is empty._" />
+    {:else if !notice}
+      <p class="muted">Loading…</p>
     {/if}
   </div>
 </div>

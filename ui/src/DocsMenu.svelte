@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte'
+  import { tick, untrack } from 'svelte'
   import { overlay } from './overlay.svelte'
 
   export interface DocEntry {
@@ -24,11 +24,11 @@
   let popup = $state<HTMLDivElement>()
   let pos = $state({ left: 0, top: 0, maxHeight: 0 })
 
-  const active = $derived(docs.find((d) => d.tab === current))
+  const active = $derived(docs.find((d) => d.hidden && d.tab === current))
 
   $effect(() => {
     if (!open) return
-    overlay.open++
+    untrack(() => overlay.open++)
     return () => overlay.open--
   })
 
