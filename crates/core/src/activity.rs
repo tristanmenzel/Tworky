@@ -164,6 +164,9 @@ struct Record {
     beat: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     phase: Option<Phase>,
+    /// Plan-mode plans this worker's sessions wrote, kept until cleanup.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    plan_files: Vec<PathBuf>,
 }
 
 impl Record {
@@ -319,6 +322,20 @@ pub fn touch(paths: &Paths, worker: &str) -> Result<()> {
 
 pub fn set_phase(paths: &Paths, worker: &str, phase: Phase) -> Result<()> {
     update(paths, worker, |r| r.phase = Some(phase))
+}
+
+pub fn add_plan_file(paths: &Paths, worker: &str, path: &Path) -> Result<()> {
+    update(paths, worker, |r| {
+        if !r.plan_files.iter().any(|p| crate::docs::same_path(p, path)) {
+            r.plan_files.push(path.to_path_buf());
+        }
+    })
+}
+
+pub fn plan_files(paths: &Paths, worker: &str) -> Vec<PathBuf> {
+    load(&dir(paths).join(format!("{worker}.json")))
+        .map(|r| r.plan_files)
+        .unwrap_or_default()
 }
 
 pub fn hand_over(paths: &Paths, worker: &str, handover: Handover) -> Result<()> {
@@ -953,6 +970,42 @@ mod tests {
         assert_eq!(read(&paths, "acme-1").unwrap().phase, Some(Phase::Building));
         let saved = std::fs::read_to_string(dir(&paths).join("acme-1.json")).unwrap();
         assert!(saved.contains(r#""phase":"building""#), "{saved}");
+    }
+
+    #[test]
+    fn plan_files_are_listed_once_and_last_across_launches_and_conversations() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = paths(home.path());
+        assert!(plan_files(&paths, "acme-1").is_empty());
+        let fox = Path::new("plans").join("fox.md");
+        let owl = Path::new("plans").join("owl.md");
+        add_plan_file(&paths, "acme-1", &fox).unwrap();
+        add_plan_file(&paths, "acme-1", &owl).unwrap();
+        add_plan_file(&paths, "acme-1", &fox).unwrap();
+        assert_eq!(plan_files(&paths, "acme-1"), [fox.clone(), owl.clone()]);
+
+        launching(&paths, "acme-1").unwrap();
+        new_conversation(&paths, "acme-1").unwrap();
+        session_start(&paths, "acme-1").unwrap();
+        assert_eq!(plan_files(&paths, "acme-1"), [fox, owl]);
+        assert_eq!(read(&paths, "acme-1").unwrap().beat, 1);
+
+        forget(&paths, "acme-1");
+        assert!(plan_files(&paths, "acme-1").is_empty());
+    }
+
+    #[test]
+    fn a_record_without_plan_files_still_parses() {
+        let home = tempfile::tempdir().unwrap();
+        let paths = paths(home.path());
+        std::fs::create_dir_all(dir(&paths)).unwrap();
+        std::fs::write(
+            dir(&paths).join("acme-1.json"),
+            r#"{"activity":"working","beat":4,"phase":"planning"}"#,
+        )
+        .unwrap();
+        assert!(plan_files(&paths, "acme-1").is_empty());
+        assert_eq!(read(&paths, "acme-1").unwrap().phase, Some(Phase::Planning));
     }
 
     #[test]

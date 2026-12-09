@@ -92,6 +92,15 @@ enum Command {
         #[arg(long = "worker", short = 'w', env = "TW_WORKER_ID")]
         id: String,
     },
+    /// Record a plan-mode plan a Write or Edit hook's input wrote, so it shows as one of the
+    /// worker's docs. Run by session hooks.
+    SessionDoc {
+        /// Read the hook's JSON input from stdin. Input that isn't a plan-mode plan changes nothing.
+        #[arg(long)]
+        from_hook: bool,
+        #[arg(long = "worker", short = 'w', env = "TW_WORKER_ID")]
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -560,6 +569,16 @@ fn main() -> Result<()> {
             };
             match tworky_core::activity::phase_from_hook(&input) {
                 Some(phase) => tworky_core::activity::set_phase(&Paths::resolve()?, &id, phase),
+                None => Ok(()),
+            }
+        }
+        Command::SessionDoc { from_hook, id } => {
+            anyhow::ensure!(from_hook, "pass --from-hook with the hook's input on stdin");
+            let plan = hook_input().zip(tworky_core::claude_config::claude_home());
+            match plan
+                .and_then(|(input, home)| tworky_core::docs::plan_file_from_hook(&input, &home))
+            {
+                Some(path) => tworky_core::activity::add_plan_file(&Paths::resolve()?, &id, &path),
                 None => Ok(()),
             }
         }
