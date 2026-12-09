@@ -574,7 +574,10 @@ fn main() -> Result<()> {
         }
         Command::SessionDoc { from_hook, id } => {
             anyhow::ensure!(from_hook, "pass --from-hook with the hook's input on stdin");
-            let plan = hook_input().zip(tworky_core::claude_config::claude_home());
+            let Some(text) = hook_text().filter(|t| t.contains("\"plan\"")) else {
+                return Ok(());
+            };
+            let plan = parse_hook_input(&text).zip(tworky_core::claude_config::claude_home());
             match plan
                 .and_then(|(input, home)| tworky_core::docs::plan_file_from_hook(&input, &home))
             {
@@ -595,8 +598,12 @@ fn main() -> Result<()> {
     }
 }
 
-/// A terminal on stdin means a person ran the command, and reading it would block.
 fn hook_input() -> Option<serde_json::Value> {
+    parse_hook_input(&hook_text()?)
+}
+
+/// A terminal on stdin means a person ran the command, and reading it would block.
+fn hook_text() -> Option<String> {
     use std::io::{IsTerminal, Read};
     let mut stdin = std::io::stdin();
     if stdin.is_terminal() {
@@ -604,7 +611,7 @@ fn hook_input() -> Option<serde_json::Value> {
     }
     let mut text = String::new();
     stdin.read_to_string(&mut text).ok()?;
-    parse_hook_input(&text)
+    Some(text)
 }
 
 fn parse_hook_input(text: &str) -> Option<serde_json::Value> {

@@ -48,8 +48,9 @@ pub struct Roots {
     plans: Option<PathBuf>,
 }
 
-/// A worker's or worktree's Graft root that resolves outside its own folder (through a committed
-/// `.claude/graft` symlink, say) is dropped, so it can't widen the scan or the reads.
+/// A Graft root that resolves anywhere but its own spot in its owner's folder (through a committed
+/// `.claude/graft` symlink, say), and a worktree that resolves outside the worker's folder, are
+/// dropped, so neither can widen the scan or the reads.
 pub fn roots(worker_dir: &Path, worktree_dirs: &[PathBuf], claude_home: Option<&Path>) -> Roots {
     let mut graft = Vec::new();
     let mut add = |owner: &Path, sub: &[&str], kind: DocKind| {
@@ -57,8 +58,9 @@ pub fn roots(worker_dir: &Path, worktree_dirs: &[PathBuf], claude_home: Option<&
             return;
         };
         let path = sub.iter().fold(owner.to_path_buf(), |p, s| p.join(s));
+        let expected = sub.iter().fold(owner_canonical, |p, s| p.join(s));
         if let Ok(canonical) = path.canonicalize()
-            && canonical.starts_with(&owner_canonical)
+            && same_path(&canonical, &expected)
             && canonical.is_dir()
         {
             graft.push(Root {
@@ -68,7 +70,14 @@ pub fn roots(worker_dir: &Path, worktree_dirs: &[PathBuf], claude_home: Option<&
             });
         }
     };
-    for dir in std::iter::once(worker_dir).chain(worktree_dirs.iter().map(PathBuf::as_path)) {
+    let worker_canonical = worker_dir.canonicalize().ok();
+    let worktrees = worktree_dirs.iter().filter(|dir| {
+        worker_canonical.as_deref().is_some_and(|worker| {
+            dir.canonicalize()
+                .is_ok_and(|dir| strictly_inside(&dir, worker))
+        })
+    });
+    for dir in std::iter::once(worker_dir).chain(worktrees.map(PathBuf::as_path)) {
         add(dir, &[".claude", "graft", "plans"], DocKind::Plan);
         add(dir, &[".claude", "graft", "research"], DocKind::Research);
     }
@@ -79,19 +88,37 @@ pub fn roots(worker_dir: &Path, worktree_dirs: &[PathBuf], claude_home: Option<&
     }
 }
 
-/// The plan file a PostToolUse hook's input wrote, when the session was in plan mode and the file
-/// is a `.md` under `<claude_home>/plans/`.
+/// The plan file a PostToolUse hook's input wrote with Write or Edit, when the session was in plan
+/// mode and the file is a `.md` under `<claude_home>/plans/`, as spelt or once canonicalised.
 pub fn plan_file_from_hook(input: &serde_json::Value, claude_home: &Path) -> Option<PathBuf> {
-    if input.get("permission_mode")?.as_str()? != "plan" {
+    if input
+        .get("hook_event_name")
+        .is_some_and(|e| e != "PostToolUse")
+        || !matches!(input.get("tool_name")?.as_str()?, "Write" | "Edit")
+        || input.get("permission_mode")?.as_str()? != "plan"
+    {
         return None;
     }
     let path = Path::new(input.pointer("/tool_input/file_path")?.as_str()?);
     if !is_markdown(path) || has_parent_dir(path) {
         return None;
     }
-    let plans = folded(&claude_home.join("plans"));
-    let candidate = folded(path);
-    (candidate != plans && candidate.starts_with(&plans)).then(|| normalise(path))
+    let plans = claude_home.join("plans");
+    let canonically_inside = || {
+        let plans = plans.canonicalize().ok()?;
+        let target = path
+            .canonicalize()
+            .ok()
+            .or_else(|| Some(path.parent()?.canonicalize().ok()?.join(path.file_name()?)))?;
+        Some(strictly_inside(&target, &plans))
+    };
+    (strictly_inside(path, &plans) || (path.is_absolute() && canonically_inside() == Some(true)))
+        .then(|| normalise(path))
+}
+
+fn strictly_inside(path: &Path, dir: &Path) -> bool {
+    let (path, dir) = (folded(path), folded(dir));
+    path != dir && path.starts_with(&dir)
 }
 
 /// The worker's docs: Graft files found under its roots plus recorded plan files that still exist,
@@ -101,11 +128,17 @@ pub fn list(roots: &Roots, plan_files: &[PathBuf]) -> Vec<Doc> {
     for root in &roots.graft {
         scan(root, &root.path, 1, &mut docs);
     }
-    docs.extend(plan_files.iter().filter(|p| p.is_file()).map(|p| Doc {
-        path: normalise(p),
-        label: stem(p),
-        kind: DocKind::PlanMode,
-    }));
+    docs.extend(
+        plan_files
+            .iter()
+            .filter(|p| check(roots, plan_files, p).ok().flatten().is_some())
+            .map(|p| Doc {
+                path: normalise(p),
+                label: stem(p),
+                kind: DocKind::PlanMode,
+            }),
+    );
+    docs.retain(|d| d.path.to_str().is_some());
     docs.sort_by_cached_key(|d| folded(&d.path));
     docs.dedup_by(|a, b| same_path(&a.path, &b.path));
     docs
@@ -197,15 +230,20 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
 
 /// The file behind `path`, canonicalised, when it is one of the worker's docs; `None` when an
 /// authorised path no longer exists. Authorised means a `.md` path under a Graft root or recorded
-/// in `plan_files`, whose canonical form is a regular file inside one of the canonical roots.
+/// in `plan_files`, whose canonical form is a regular `.md` file inside the canonical form of the
+/// root that authorised it: that Graft root, or `<claude_home>/plans` for a recorded one.
 pub fn check(roots: &Roots, plan_files: &[PathBuf], path: &Path) -> Result<Option<PathBuf>> {
     let key = folded(path);
-    let under_root = roots
+    let mut allowed: Vec<&PathBuf> = roots
         .graft
         .iter()
-        .any(|r| key.starts_with(folded(&r.path)) || key.starts_with(folded(&r.canonical)));
-    let recorded = plan_files.iter().any(|p| folded(p) == key);
-    if !is_markdown(path) || has_parent_dir(path) || !(under_root || recorded) {
+        .filter(|r| key.starts_with(folded(&r.path)) || key.starts_with(folded(&r.canonical)))
+        .map(|r| &r.canonical)
+        .collect();
+    if plan_files.iter().any(|p| folded(p) == key) {
+        allowed.extend(&roots.plans);
+    }
+    if !is_markdown(path) || has_parent_dir(path) || allowed.is_empty() {
         bail!("{} is not one of this worker's docs", path.display());
     }
     let canonical = match path.canonicalize() {
@@ -213,13 +251,8 @@ pub fn check(roots: &Roots, plan_files: &[PathBuf], path: &Path) -> Result<Optio
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let inside = roots
-        .graft
-        .iter()
-        .map(|r| &r.canonical)
-        .chain(&roots.plans)
-        .any(|root| canonical.starts_with(root));
-    if !inside || !canonical.is_file() {
+    let inside = allowed.iter().any(|root| strictly_inside(&canonical, root));
+    if !inside || !is_markdown(&canonical) || !canonical.is_file() {
         bail!("{} is not one of this worker's docs", path.display());
     }
     Ok(Some(canonical))
@@ -305,13 +338,55 @@ mod tests {
             hook("plan", &text.to_string_lossy()),
             hook("plan", &escape.to_string_lossy()),
             hook("plan", "README.md"),
-            json!({ "permission_mode": "plan" }),
-            json!({ "permission_mode": "plan", "tool_input": { "file_path": 3 } }),
+            json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Write",
+                "permission_mode": "plan",
+                "tool_input": { "file_path": native },
+            }),
+            json!({
+                "tool_name": "Read",
+                "permission_mode": "plan",
+                "tool_input": { "file_path": native },
+            }),
+            json!({ "permission_mode": "plan", "tool_input": { "file_path": native } }),
+            json!({ "tool_name": "Edit", "permission_mode": "plan" }),
+            json!({ "tool_name": "Edit", "permission_mode": "plan", "tool_input": { "file_path": 3 } }),
             json!({ "tool_input": { "file_path": native } }),
             json!("plan"),
         ] {
             assert_eq!(plan_file_from_hook(&input, home), None, "{input}");
         }
+    }
+
+    #[test]
+    fn a_plan_file_spelt_through_another_path_to_the_plans_folder_is_a_plan_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real-home");
+        std::fs::create_dir_all(real.join("plans")).unwrap();
+        std::fs::create_dir_all(real.join("projects")).unwrap();
+        let link = dir.path().join("link-home");
+        let home = if symlink_dir(&real, &link) {
+            link
+        } else {
+            real.clone()
+        };
+        let plans = real.join("plans").canonicalize().unwrap();
+        let written = plans.join("gentle-fox.md");
+        std::fs::write(&written, "# Plan").unwrap();
+        for file in [written, plans.join("not-yet.md")] {
+            assert_eq!(
+                plan_file_from_hook(&hook("plan", &file.to_string_lossy()), &home),
+                Some(normalise(&file)),
+                "{}",
+                file.display()
+            );
+        }
+        let elsewhere = real.join("projects").canonicalize().unwrap().join("x.md");
+        assert_eq!(
+            plan_file_from_hook(&hook("plan", &elsewhere.to_string_lossy()), &home),
+            None
+        );
     }
 
     struct Worker {
@@ -442,8 +517,17 @@ mod tests {
         #[cfg(unix)]
         let made = std::os::unix::fs::symlink(target, link);
         #[cfg(windows)]
-        let made = std::os::windows::fs::symlink_dir(target, link);
-        made.is_ok()
+        let made = std::os::windows::fs::symlink_dir(target, link).or_else(|_| {
+            std::process::Command::new("cmd")
+                .arg("/c")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .output()
+                .map(|_| ())
+        });
+        made.is_ok() && link.is_dir()
     }
 
     fn symlink_file(target: &Path, link: &Path) -> bool {
@@ -473,6 +557,41 @@ mod tests {
             .join("plans")
             .join("secret.md");
         assert!(read(&roots, &[], &secret, None).is_err());
+    }
+
+    #[test]
+    fn a_graft_plans_symlink_to_its_own_repo_is_not_a_root() {
+        let w = worker();
+        write(&w.worktree.join("README.md"), "r");
+        let plans = w.worktree.join(".claude").join("graft").join("plans");
+        if !symlink_dir(&w.worktree, &plans) {
+            eprintln!("skipped: this OS user can't create symlinks");
+            return;
+        }
+        let roots = w.roots();
+        assert!(list(&roots, &[]).is_empty());
+        assert!(read(&roots, &[], &plans.join("README.md"), None).is_err());
+    }
+
+    #[test]
+    fn a_worktree_symlinked_out_of_the_worker_is_not_scanned() {
+        let w = worker();
+        let outside = w.root.join("outside");
+        write(
+            &outside
+                .join(".claude")
+                .join("graft")
+                .join("plans")
+                .join("secret.md"),
+            "s",
+        );
+        let linked = w.worker.join("linked");
+        if !symlink_dir(&outside, &linked) {
+            eprintln!("skipped: this OS user can't create symlinks");
+            return;
+        }
+        let roots = roots(&w.worker, &[linked], Some(&w.home));
+        assert!(list(&roots, &[]).is_empty());
     }
 
     #[test]
@@ -574,6 +693,38 @@ mod tests {
             .join("plans")
             .join("link.md");
         if !symlink_file(&outside, &link) {
+            eprintln!("skipped: this OS user can't create symlinks");
+            return;
+        }
+        assert!(read(&w.roots(), &[], &link, None).is_err());
+    }
+
+    #[test]
+    fn a_graft_doc_symlink_into_the_plans_folder_needs_a_recorded_plan() {
+        let w = worker();
+        let plan = w.home.join("plans").join("p.md");
+        write(&plan, "p");
+        let link = w
+            .worker
+            .join(".claude")
+            .join("graft")
+            .join("plans")
+            .join("link.md");
+        if !symlink_file(&plan, &link) {
+            eprintln!("skipped: this OS user can't create symlinks");
+            return;
+        }
+        assert!(read(&w.roots(), &[], &link, None).is_err());
+    }
+
+    #[test]
+    fn a_markdown_symlink_to_a_text_file_in_the_same_root_is_refused() {
+        let w = worker();
+        let plans = w.worker.join(".claude").join("graft").join("plans");
+        let text = plans.join("notes.txt");
+        write(&text, "t");
+        let link = plans.join("notes.md");
+        if !symlink_file(&text, &link) {
             eprintln!("skipped: this OS user can't create symlinks");
             return;
         }

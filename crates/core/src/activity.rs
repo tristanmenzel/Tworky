@@ -325,8 +325,12 @@ pub fn set_phase(paths: &Paths, worker: &str, phase: Phase) -> Result<()> {
 }
 
 pub fn add_plan_file(paths: &Paths, worker: &str, path: &Path) -> Result<()> {
+    let recorded = |files: &[PathBuf]| files.iter().any(|p| crate::docs::same_path(p, path));
+    if recorded(&plan_files(paths, worker)) {
+        return Ok(());
+    }
     update(paths, worker, |r| {
-        if !r.plan_files.iter().any(|p| crate::docs::same_path(p, path)) {
+        if !recorded(&r.plan_files) {
             r.plan_files.push(path.to_path_buf());
         }
     })
