@@ -1599,6 +1599,7 @@ fn main() {
             browser::browser_start_service,
             browser::browser_retry,
             browser::browser_history,
+            browser::browser_devtools,
             browser::browser_bounds,
             browser::browser_set_viewport,
             browser::browser_show,

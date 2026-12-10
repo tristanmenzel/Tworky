@@ -498,6 +498,7 @@ export const api = {
   browserNavigate: (tab: number, url: string) => invoke<unknown>('browser_navigate', { tab, url }),
   browserHistory: (tab: number, action: 'back' | 'forward' | 'reload') =>
     invoke<void>('browser_history', { tab, action }),
+  browserDevtools: (tab: number) => invoke<void>('browser_devtools', { tab }),
   browserBounds: (tab: number, bounds: Bounds) => invoke<void>('browser_bounds', { tab, bounds }),
   browserShow: (tab: number | null) => invoke<void>('browser_show', { tab, load: showLoad, seq: ++showSeq }),
   browserClose: (tab: number) => invoke<void>('browser_close', { tab }),

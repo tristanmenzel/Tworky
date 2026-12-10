@@ -1065,6 +1065,12 @@ pub async fn browser_history(app: AppHandle, tab: u64, action: String) -> CmdRes
 }
 
 #[tauri::command]
+pub async fn browser_devtools(app: AppHandle, tab: u64) -> CmdResult<()> {
+    app.state::<Browser>().tab(tab)?;
+    host::open_devtools(&app, tab).await
+}
+
+#[tauri::command]
 pub async fn browser_bounds(app: AppHandle, tab: u64, bounds: Bounds) -> CmdResult<()> {
     host::set_bounds(&app, tab, bounds).await
 }

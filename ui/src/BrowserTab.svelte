@@ -177,6 +177,14 @@
     >
       <svg viewBox="0 0 20 20"><path d="M16 10a6 6 0 1 1-1.76-4.24M16 3.5v3.5h-3.5" /></svg>
     </button>
+    <button
+      class="icon"
+      title="DevTools (F12 in the page)"
+      aria-label="DevTools (F12 in the page)"
+      onclick={() => call(() => api.browserDevtools(tab.id))}
+    >
+      <svg viewBox="0 0 20 20"><path d="M7 6l-4 4 4 4M13 6l4 4-4 4M11 4.5l-2 11" /></svg>
+    </button>
     {#if tab.account === null}
       <span class="anonymous muted" title="Signed in as nobody; the profile is discarded when the tab closes"
         >Anonymous</span

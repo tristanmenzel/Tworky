@@ -114,7 +114,9 @@ impl Cdp for TabCdp {
             match tokio::time::timeout(CALL_TIMEOUT, rx).await {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Err(format!("tab {tab} closed during {name}")),
-                Err(_) => Err(format!("{name} got no answer in {CALL_TIMEOUT:?}")),
+                Err(_) => Err(format!(
+                    "{name} got no answer in {CALL_TIMEOUT:?} (a page paused in DevTools' debugger doesn't answer)"
+                )),
             }
         }
     }
@@ -269,7 +271,7 @@ pub async fn create(app: &AppHandle, tab: &Arc<Tab>, profile: &str) -> Result<()
         let view = build(app, dir, profile, |builder| {
             builder
                 .with_general_autofill_enabled(false)
-                .with_devtools(cfg!(debug_assertions))
+                .with_devtools(true)
                 .with_on_page_load_handler(move |event, url| {
                     match event {
                         PageLoadEvent::Started => load_events.load_started(&url),
@@ -589,6 +591,17 @@ pub async fn history(app: &AppHandle, id: u64, action: &str) -> Result<(), Strin
                 }
             }
             .map_err(|e| e.to_string())
+        })
+    })
+    .await
+}
+
+pub async fn open_devtools(app: &AppHandle, id: u64) -> Result<(), String> {
+    on_main(app, move |_| {
+        HOST.with(|h| {
+            let h = h.borrow();
+            let view = h.views.get(&id).ok_or("the tab is closed")?;
+            unsafe { view.webview().OpenDevToolsWindow() }.map_err(|e| e.to_string())
         })
     })
     .await
