@@ -37,6 +37,7 @@ use wry::{
 use super::{Bounds, Shown, Tab};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
+const NO_ANSWER_HINT: &str = "a page paused in DevTools' debugger doesn't answer, and the call may still finish once it resumes";
 
 /// Each tab is a WebView2 child of the main window. A hidden tab is never made invisible,
 /// because a WebView2 created hidden never loads and screenshots of one hang. It is stacked
@@ -115,7 +116,7 @@ impl Cdp for TabCdp {
                 Ok(Ok(result)) => result,
                 Ok(Err(_)) => Err(format!("tab {tab} closed during {name}")),
                 Err(_) => Err(format!(
-                    "{name} got no answer in {CALL_TIMEOUT:?} (a page paused in DevTools' debugger doesn't answer)"
+                    "{name} got no answer in {CALL_TIMEOUT:?} ({NO_ANSWER_HINT})"
                 )),
             }
         }
@@ -158,7 +159,7 @@ pub async fn apply_metrics(app: &AppHandle, id: u64) -> Result<(), String> {
         Ok(Ok(result)) => result.map(drop),
         Ok(Err(_)) => Err(format!("tab {id} closed while its viewport was set")),
         Err(_) => Err(format!(
-            "the viewport's metrics got no answer in {CALL_TIMEOUT:?}"
+            "the viewport's metrics got no answer in {CALL_TIMEOUT:?} ({NO_ANSWER_HINT})"
         )),
     }
 }
